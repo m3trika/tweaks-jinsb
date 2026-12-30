@@ -9,7 +9,7 @@ const folderClass = cls("SBFolderIcon");
 const active = new Map();
 const pending = new Map();
 let enabled = true, dock = true, folders = true, roundness = 1, scheduled = false;
-let hideShadow = false, stopRenewal = null;
+let hideShadow = false, reduceRim = false, trim = 0, stopRenewal = null;
 let warned = false;
 
 function report(error) {
@@ -71,63 +71,87 @@ function artwork(view) {
   return null;
 }
 
-// A constant presentation value preserves SpringBoard's underlying opacity.
-// The override expires by itself if jinsb stops without calling onSwitch.
+// Keep system values intact. These overrides expire if jinsb stops.
 const shadowKey = "com.m3trika.roundicons.shadow";
-let transparent = null;
+const rimKey = "com.m3trika.roundicons.rim";
+const transparent = {};
 
-function suppress(layer, property) {
-  if (!transparent) {
-    transparent = {};
-    for (const key of ["shadowOpacity", "opacity"]) {
-      const animation = cls("CABasicAnimation").animationWithKeyPath_(key);
-      animation.setFromValue_(0);
-      animation.setToValue_(0);
-      animation.setDuration_(60);
-      transparent[key] = animation;
+function suppress({ layer, property, key }) {
+  if (!transparent[property]) {
+    const animation = cls("CABasicAnimation").animationWithKeyPath_(property);
+    animation.setFromValue_(0);
+    animation.setToValue_(0);
+    animation.setDuration_(60);
+    transparent[property] = animation;
+  }
+  layer.addAnimation_forKey_(transparent[property], key);
+}
+
+function restoreEffects(entry) {
+  for (const { layer, key } of entry.effects) {
+    try { layer.removeAnimationForKey_(key); } catch (error) { report(error); }
+  }
+  entry.effects = [];
+}
+
+// Match only dedicated decorations, never generic glass, artwork or touch feedback.
+function rimDecoration(name) {
+  return !/badge|label|selection|pressed|progress/i.test(name)
+    && /(?:specular(?:highlight|reflection)?|glint|shine|gloss|rimlight|edgelight|(?:glass|icon)(?:rim|glow)|glasshighlight)(?:overlay|effect|image)?(?:view|layer)?$/i.test(name.replace(/[ _-]/g, ""));
+}
+
+function updateEffects(entry) {
+  if (!hideShadow && !reduceRim) return restoreEffects(entry);
+  const targets = [];
+  function add(layer, property, key) {
+    if (!targets.some(t => t.key === key && t.layer.isEqual_(layer))) {
+      targets.push({ layer, property, key });
     }
   }
-  layer.addAnimation_forKey_(transparent[property], shadowKey);
-}
-
-function restoreShadows(entry) {
-  for (const { layer } of entry.shadows) {
-    try { layer.removeAnimationForKey_(shadowKey); } catch (error) { report(error); }
-  }
-  entry.shadows = [];
-}
-
-function updateShadows(entry) {
-  if (!hideShadow) return restoreShadows(entry);
-  const targets = [];
-  function add(layer, property) {
-    if (layer && !targets.some(t => t.layer.isEqual_(layer))) targets.push({ layer, property });
-  }
-  const { view, image } = entry;
+  const { view, image, background } = entry;
   const hosts = [view, image];
   if (view.respondsToSelector_("contentContainerView")) hosts.push(view.contentContainerView());
+  if (background) hosts.push(background);
+  const layers = hosts.filter(Boolean).map(host => host.layer());
+  function decoration(layer, key) {
+    if (!layers.some(l => l.isEqual_(layer))) add(layer, "opacity", key);
+  }
   for (const host of hosts) {
     if (!host) continue;
     const layer = host.layer();
-    if (layer.shadowOpacity() > 0) add(layer, "shadowOpacity");
-    // Only touch a separate image if the icon identifies it as its shadow.
+    if (hideShadow && layer.shadowOpacity() > 0) add(layer, "shadowOpacity", shadowKey);
+    if (reduceRim) {
+      if ((host === image || host === background) && layer.borderWidth() > 0) {
+        add(layer, "borderWidth", rimKey);
+      }
+      // Some decorations are standalone layers without a UIView.
+      for (const child of layer.sublayers() || []) {
+        const name = String(child.name() || child.class());
+        if (rimDecoration(name)) decoration(child, rimKey);
+      }
+    }
     const named = [];
-    for (const selector of ["shadowView", "shadowImageView"]) {
-      if (host.respondsToSelector_(selector)) named.push(host.call(selector));
+    if (hideShadow) {
+      for (const selector of ["shadowView", "shadowImageView"]) {
+        if (host.respondsToSelector_(selector)) named.push(host.call(selector));
+      }
     }
     for (const child of host.subviews()) {
       const name = String(child.class());
       if (/Badge|Label/.test(name) || child.isEqual_(image)) continue;
-      if (/Shadow(Image)?View$/.test(name) || named.some(v => v && child.isEqual_(v))) {
-        add(child.layer(), "opacity");
+      if (reduceRim && rimDecoration(name)) decoration(child.layer(), rimKey);
+      if (hideShadow && (/Shadow(Image)?View$/.test(name) || named.some(v => v && child.isEqual_(v)))) {
+        decoration(child.layer(), shadowKey);
       }
     }
   }
-  for (const old of entry.shadows) {
-    if (!targets.some(t => t.layer.isEqual_(old.layer))) old.layer.removeAnimationForKey_(shadowKey);
+  for (const old of entry.effects) {
+    if (!targets.some(t => t.key === old.key && t.layer.isEqual_(old.layer))) {
+      old.layer.removeAnimationForKey_(old.key);
+    }
   }
-  entry.shadows = targets;
-  for (const target of targets) suppress(target.layer, target.property);
+  entry.effects = targets;
+  for (const target of targets) suppress(target);
 }
 
 // Do not replace SpringBoard's own mask on folder artwork. An additional
@@ -168,7 +192,7 @@ function clipFolder(entry, targets) {
 function restore(key) {
   const entry = active.get(key);
   if (!entry) return;
-  restoreShadows(entry);
+  restoreEffects(entry);
   if (entry.clips) {
     for (const clip of entry.clips) clearClip(clip);
     active.delete(key);
@@ -199,7 +223,7 @@ function update(view, preview, background) {
     if (!folders) return restore(key);
     let group = active.get(key);
     if (!group) {
-      group = { view, image, preview, clips: [], shadows: [] };
+      group = { view, image, preview, clips: [], effects: [] };
       active.set(key, group);
     }
     if (preview) group.preview = preview;
@@ -210,7 +234,7 @@ function update(view, preview, background) {
     const targets = [image];
     if (background && !background.isEqual_(image) && !background.isEqual_(view)) targets.push(background);
     clipFolder(group, targets);
-    updateShadows(group);
+    updateEffects(group);
     return;
   }
   const [x, y, width, height] = image.bounds();
@@ -231,18 +255,21 @@ function update(view, preview, background) {
     mask.setUserInteractionEnabled_(false);
     mask.setClipsToBounds_(true);
   }
-  const maxRadius = Math.min(width, height) / 2;
+  // A highlight baked into the icon pixels has no separate layer to hide.
+  // Trim only our own artwork mask, leaving badge, label and hit area alone.
+  const inset = Math.min(trim, Math.min(width, height) / 8);
+  const maxRadius = Math.min(width, height) / 2 - inset;
   const nativeRadius = roundness < 1 && view.respondsToSelector_("iconImageCornerRadius")
-    ? Math.max(0, Math.min(maxRadius, view.iconImageCornerRadius())) : 0;
-  mask.setFrame_([x, y, width, height]);
+    ? Math.max(0, Math.min(maxRadius, view.iconImageCornerRadius() - inset)) : 0;
+  mask.setFrame_([x + inset, y + inset, width - 2 * inset, height - 2 * inset]);
   mask.layer().setCornerRadius_(nativeRadius + (maxRadius - nativeRadius) * roundness);
   if (!previous || !mask.isEqual_(previous.mask)) {
-    if (previous) restoreShadows(previous);
+    if (previous) restoreEffects(previous);
     whenGone(image, "setMaskView:", 0);
     image.setMaskView_(mask);
-    active.set(key, { view, image, mask, shadows: [] });
+    active.set(key, { view, image, mask, effects: [] });
   }
-  updateShadows(active.get(key));
+  updateEffects(active.get(key));
 }
 
 // Wait until the icon has its final bounds and combine duplicate updates.
@@ -273,16 +300,19 @@ function refresh() {
   folders = Boolean(pref("folders") ?? true);
   roundness = enabled ? Math.min(100, Math.max(0, Number(pref("roundness")))) / 100 : 0;
   hideShadow = roundness > 0 && Boolean(pref("hideShadow"));
-  if (!hideShadow && stopRenewal) {
+  reduceRim = roundness > 0 && Boolean(pref("reduceRim"));
+  const requested = Number(pref("edgeTrim") ?? 1);
+  trim = reduceRim && Number.isFinite(requested) ? Math.min(3, Math.max(0, requested)) : 0;
+  if (!hideShadow && !reduceRim && stopRenewal) {
     stopRenewal();
     stopRenewal = null;
   }
-  if (hideShadow && !stopRenewal) {
+  if ((hideShadow || reduceRim) && !stopRenewal) {
     stopRenewal = every(30, () => {
-      if (!enabled || !hideShadow) return;
+      if (!enabled || (!hideShadow && !reduceRim)) return;
       for (const entry of active.values()) {
         try {
-          for (const target of entry.shadows) suppress(target.layer, target.property);
+          for (const target of entry.effects) suppress(target);
         } catch (error) { report(error); }
       }
     });

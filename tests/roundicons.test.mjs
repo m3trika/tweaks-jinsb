@@ -26,6 +26,9 @@ class View {
   class() { return this.type; }
   subviews() { return []; }
   shadowOpacity() { return this.shadow; }
+  borderWidth() { return this.border ?? 0; }
+  sublayers() { return this.parts ?? null; }
+  name() { return this.layerName; }
   addAnimation_forKey_(a, key) { this.animations.set(key, { ...a }); }
   removeAnimationForKey_(key) { this.animations.delete(key); }
   constructor(type = 'UIView') { this.type = type; this.id = ++id; }
@@ -376,4 +379,94 @@ test('generic folder images with pre-existing masks also receive a reversible cl
   assert.ok(!folder.image.clipsToBounds());
   assert.equal(folder.image.cornerRadius(), 0);
   assert.equal(folder.image.maskView(), native);
+});
+
+const rimKey = 'com.m3trika.roundicons.rim';
+test('rim reduction hides only decorative layers and works independently of shadows', () => {
+  const app = new Icon(), glass = new View('SBGlassView'), shine = new View('SBIconShineView');
+  const specular = new View('CALayer'), glint = new View('SBGlassGlintLayer');
+  const keep = ['SBIconBadgeGlowView', 'SBIconLabelShineView', 'SBIconHighlightView',
+    'UIImageView', 'SBIconProgressView', 'SBIconSelectionGlowView'].map(t => new View(t));
+  specular.layerName = 'specular highlight';
+  app.image.layerName = 'shine'; // never hide the backing layer of the artwork itself
+  app.image.border = 1;
+  app.image.shadow = 0.6;
+  app.parts = [app.image, glass];
+  app.image.parts = [specular, glint, ...keep];
+  app.image.subviews = () => [shine, glass, ...keep];
+  const s = load([app]);
+  assert.equal(s.prefs.reduceRim, false);
+  assert.equal(shine.animations.size, 0);
+  s.prefs.reduceRim = true;
+  s.change(); s.flush();
+  assert.equal(app.image.animations.get(rimKey).property, 'borderWidth');
+  assert.equal(app.image.animations.has(shadowKey), false);
+  for (const layer of [shine, glint, specular]) {
+    assert.equal(layer.animations.get(rimKey).property, 'opacity');
+    assert.equal(layer.animations.get(rimKey).to, 0);
+  }
+  for (const layer of [app, glass, ...keep]) assert.equal(layer.animations.size, 0);
+  s.prefs.hideShadow = true;
+  s.change(); s.flush();
+  assert.equal(app.image.animations.get(shadowKey).property, 'shadowOpacity');
+  assert.equal(app.image.animations.get(rimKey).property, 'borderWidth');
+  s.prefs.reduceRim = false;
+  s.change(); s.flush();
+  for (const layer of [shine, glint, specular, app.image]) assert.ok(!layer.animations.has(rimKey));
+  assert.equal(app.image.animations.get(shadowKey).property, 'shadowOpacity');
+  assert.equal(app.image.border, 1);
+  s.toggle(false);
+  assert.equal(app.image.animations.size, 0);
+});
+
+test('trim crops the artwork symmetrically and zero restores the whole icon', () => {
+  const app = new Icon(), widget = new Icon('Root', 'SBWidgetIcon');
+  app.image.bounds = () => [4, 6, 60, 60];
+  const s = load([app, widget]);
+  const mask = app.image.maskView();
+  assert.deepEqual([...mask.frame], [4, 6, 60, 60]);
+  s.prefs.reduceRim = true;
+  s.change(); s.flush();
+  assert.deepEqual([...mask.frame], [5, 7, 58, 58]);
+  assert.equal(mask.radius, 29);
+  assert.ok(!app.maskView() && !widget.image.maskView());
+  for (const [value, inset] of [[1.5, 1.5], [100, 3], [-1, 0], [0, 0]]) {
+    s.prefs.edgeTrim = value;
+    s.change(); s.flush();
+    assert.deepEqual([...mask.frame], [4 + inset, 6 + inset, 60 - 2*inset, 60 - 2*inset]);
+    assert.equal(mask.radius, 30 - inset);
+  }
+  Object.assign(s.prefs, { edgeTrim: 2, roundness: 50 });
+  s.change(); s.flush();
+  assert.equal(mask.radius, 19);
+  s.prefs.reduceRim = false;
+  s.change(); s.flush();
+  assert.equal(mask.radius, 21);
+  assert.deepEqual([...mask.frame], [4, 6, 60, 60]);
+  assert.equal(s.renew, undefined);
+});
+
+test('replacing a shine layer, exclusion and disable clean up rim overrides', () => {
+  const app = new Icon('Dock'), old = new View('SBGlassRimLayer'), next = new View('SBIconGlowLayer');
+  app.image.parts = [old];
+  const s = load([app]);
+  Object.assign(s.prefs, { reduceRim: true, edgeTrim: 0 });
+  s.change(); s.flush();
+  assert.ok(old.animations.has(rimKey));
+  assert.equal(app.image.maskView().radius, 30);
+  app.image.parts = [next];
+  s.hooks['_updateIconImageViewAnimated:'](app, () => {}, false); s.flush();
+  assert.ok(!old.animations.size && next.animations.has(rimKey));
+  next.animations.clear();
+  s.renew();
+  assert.ok(next.animations.has(rimKey));
+  s.prefs.dock = false;
+  s.change(); s.flush();
+  assert.equal(next.animations.size, 0);
+  s.prefs.dock = true;
+  s.change(); s.flush();
+  assert.ok(next.animations.has(rimKey));
+  s.toggle(false);
+  assert.ok(!next.animations.size && !app.image.maskView());
+  assert.equal(s.renew, undefined);
 });
