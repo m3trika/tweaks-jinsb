@@ -1,0 +1,30 @@
+{
+ "id": "com.m3trika.roundicons",
+ "name": "Round Icons",
+ "version": "1.0.0",
+ "author": "m3trika",
+ "description": "Circular Home Screen app icons. Adjust the corners or leave the Dock unchanged.",
+ "section": "Home Screen",
+ "prefs": [
+  {
+   "key": "roundness",
+   "title": "Roundness (%)",
+   "kind": "slider",
+   "default": 100,
+   "min": 0,
+   "max": 100,
+   "step": 5
+  },
+  {
+   "key": "dock",
+   "title": "Include Dock",
+   "kind": "switch",
+   "default": true
+  },
+  {
+   "title": "100% makes a circle. 0% restores the original icon shape. Widgets and folder previews keep their normal shape.",
+   "kind": "note"
+  }
+ ],
+ "script": "// Round Icons for jinsb. Only mask the artwork, never the outer icon or its badge.\nconst View = cls(\"UIView\");\nconst solid = cls(\"UIColor\").blackColor();\nconst iconClass = cls(\"SBIconView\");\nconst imageClass = cls(\"SBIconImageView\");\nconst widgetClass = cls(\"SBWidgetIcon\");\nconst folderClass = cls(\"SBFolderIcon\");\nconst active = new Map();\nconst pending = new Map();\nlet enabled = true, dock = true, roundness = 1, scheduled = false;\nlet warned = false;\n\nfunction report(error) {\n  if (warned) return;\n  warned = true;\n  log(\"Round Icons skipped an unsupported view: \" + String(error));\n}\n\nfunction eligible(view) {\n  if (!view.window()) return false;\n  const location = String(view.location());\n  const inDock = location === \"SBIconLocationDock\" || location === \"SBIconLocationFloatingDock\";\n  if (!(location.startsWith(\"SBIconLocationRoot\") || (dock && inDock))) return false;\n  const icon = view.icon();\n  if (!icon || (widgetClass && icon.isKindOfClass_(widgetClass))) return false;\n  if (folderClass && icon.isKindOfClass_(folderClass)) return false;\n  return !view.respondsToSelector_(\"isFolderIcon\") || !view.isFolderIcon();\n}\n\nfunction artwork(view) {\n  for (const selector of [\"iconImageView\", \"_iconImageView\"]) {\n    if (!view.respondsToSelector_(selector)) continue;\n    const image = view.call(selector);\n    if (image && !image.isEqual_(view)) return image;\n  }\n  if (!imageClass) return null;\n  const hosts = [view];\n  if (view.respondsToSelector_(\"contentContainerView\")) hosts.push(view.contentContainerView());\n  for (const host of hosts) {\n    if (!host) continue;\n    for (const child of host.subviews()) {\n      if (child.isKindOfClass_(imageClass)) return child;\n    }\n  }\n  return null;\n}\n\nfunction restore(key) {\n  const entry = active.get(key);\n  if (!entry) return;\n  const current = entry.image.maskView();\n  if (current && current.isEqual_(entry.mask)) entry.image.setMaskView_(null);\n  active.delete(key);\n}\n\nfunction update(view) {\n  const key = view.hash();\n  const image = enabled && roundness > 0 && eligible(view) ? artwork(view) : null;\n  const entry = active.get(key);\n  if (entry && (!image || !entry.image.isEqual_(image))) restore(key);\n  if (!image) return;\n  const [x, y, width, height] = image.bounds();\n  if (!(width > 0 && height > 0) || Math.abs(width - height) > 1) {\n    restore(key);\n    return;\n  }\n  let mask = image.maskView();\n  const previous = active.get(key);\n  if (mask && (!previous || !mask.isEqual_(previous.mask))) {\n    active.delete(key); // a different customization owns this mask\n    return;\n  }\n  if (!mask) {\n    if (image.layer().mask()) return;\n    mask = View.new();\n    mask.setBackgroundColor_(solid);\n    mask.setUserInteractionEnabled_(false);\n    mask.setClipsToBounds_(true);\n  }\n  const maxRadius = Math.min(width, height) / 2;\n  const nativeRadius = roundness < 1 && view.respondsToSelector_(\"iconImageCornerRadius\")\n    ? Math.max(0, Math.min(maxRadius, view.iconImageCornerRadius())) : 0;\n  mask.setFrame_([x, y, width, height]);\n  mask.layer().setCornerRadius_(nativeRadius + (maxRadius - nativeRadius) * roundness);\n  if (!previous || !mask.isEqual_(previous.mask)) {\n    whenGone(image, \"setMaskView:\", 0);\n    image.setMaskView_(mask);\n    active.set(key, { view, image, mask });\n  }\n}\n\n// Wait until the icon has its final bounds and combine duplicate updates.\nfunction enqueue(view) {\n  if (!enabled || roundness === 0) return;\n  pending.set(view.hash(), view);\n  if (scheduled) return;\n  scheduled = true;\n  after(0.1, () => {\n    scheduled = false;\n    const batch = Array.from(pending.values());\n    pending.clear();\n    for (const icon of batch) {\n      try { update(icon); } catch (error) { report(error); }\n    }\n  });\n}\n\nfunction refresh() {\n  pending.clear();\n  scheduled = false;\n  const oldDock = dock, oldRadius = roundness;\n  dock = Boolean(pref(\"dock\"));\n  roundness = enabled ? Math.min(100, Math.max(0, Number(pref(\"roundness\")))) / 100 : 0;\n  if (!roundness) {\n    for (const key of Array.from(active.keys())) {\n      try { restore(key); } catch (error) { report(error); }\n    }\n    return;\n  }\n  for (const entry of active.values()) enqueue(entry.view);\n  if (active.size && oldRadius && dock === oldDock) return;\n  // A single views() result is capped. Include the children of each icon list.\n  for (const view of views(\"SBIconView\")) enqueue(view);\n  if (iconClass) {\n    for (const list of views(\"SBIconListView\")) {\n      for (const child of list.subviews()) {\n        if (child.isKindOfClass_(iconClass)) enqueue(child);\n      }\n    }\n  }\n}\n\nhook(\"SBIconView\", \"didMoveToWindow\", (view, orig) => { orig(); enqueue(view); });\nhook(\"SBIconView\", \"_updateIconImageViewAnimated:\", (view, orig, animated) => {\n  orig(animated);\n  enqueue(view);\n});\nonSwitch(on => { enabled = on; refresh(); });\nonPrefs(refresh);\nrefresh();\n"
+}
