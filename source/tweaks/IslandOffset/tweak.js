@@ -12,7 +12,13 @@
     return;
   }
 
-  const tracked = new Map();
+  // These can be siblings of the content, or be hosted separately by iOS.
+  const companions = ["_SBSystemApertureGainMapView", "_SBSystemApertureMagiciansCurtainView"]
+    .filter(n => cls(n));
+  const parts = new Map();
+  const roots = new Map();
+  const members = new Map();
+  let resolving = false;
   const marker = "m3trikaIslandCenterV2";
   const oldMarker = "m3trikaIslandOffsetV1";
   const updating = new Set();
@@ -32,11 +38,30 @@
     return width > 0 && height > width;
   }
 
-  function topLevel(view) {
-    for (let parent = view.superview(); parent; parent = parent.superview()) {
-      if (parent.isKindOfClass_(container)) return false;
+  // Prefer one shared coordinate space for background, clip and controls.
+  // Never move a window, the status bar or an arbitrary mixed-use parent.
+  function rootFor(part, win) {
+    let root = part;
+    for (let parent = part.superview(); parent; parent = parent.superview()) {
+      if (parent.isEqual_(win)) break;
+      const type = String(parent.class());
+      if (/Window|StatusBar|SpringBoardRoot|SceneRoot/.test(type)) break;
+      if (parent.isKindOfClass_(container) || /^_?SBSystemAperture.*View$/.test(type)) {
+        root = parent;
+        continue;
+      }
+      if (type !== "SBFTouchPassThroughView" && type !== "UIView") break;
+      const children = parent.subviews();
+      const islandHost = type === "SBFTouchPassThroughView"
+        && children.some(v => v.isKindOfClass_(container));
+      if (!children.length || !children.every(v => v.isEqual_(root)
+          || /^_?SBSystemAperture.*View$/.test(String(v.class()))
+          || (islandHost && String(v.class()) === "MTMaterialView"))) break;
+      // Do not climb a chain of generic full-screen wrappers.
+      if (type === "UIView" && children.length === 1 && !parent.clipsToBounds()) break;
+      root = parent;
     }
-    return true;
+    return root;
   }
 
   function pair(value) {
@@ -78,33 +103,80 @@
     layer.setValue_forKey_(amount ? [baseline, target] : null, marker);
   }
 
-  function update(view) {
+  function place(view, amount) {
     const key = view.hash();
     if (updating.has(key)) return;
     updating.add(key);
-    try {
-      if (!tracked.has(key)) migrate(view);
-      const win = enabled && offset ? view.window() : null;
-      if (!win || !topLevel(view)) {
-        position(view, 0);
-        tracked.delete(key);
-        return;
-      }
-      tracked.set(key, view);
-      waiting = false;
-      position(view, portrait(win) ? offset : 0);
-    } catch (error) { report(error); }
+    try { position(view, amount); }
+    catch (error) { report(error); }
     finally { updating.delete(key); }
   }
 
-  function tick() {
-    for (const view of tracked.values()) update(view);
+  function reconcile() {
+    if (resolving) return;
+    resolving = true;
+    try {
+      const next = new Map();
+      const attached = [];
+      let content = false;
+      members.clear();
+      for (const [key, part] of parts) {
+        const win = part.window();
+        if (!win) {
+          parts.delete(key);
+          continue;
+        }
+        const primary = part.isKindOfClass_(container);
+        const portraitMode = portrait(win);
+        if (primary && portraitMode) content = true;
+        const root = rootFor(part, win);
+        if (portraitMode) attached.push({ part, root });
+        // Collect previous-version markers even when the slider starts at zero.
+        if (!roots.has(root.hash())) roots.set(root.hash(), root);
+      }
+      if (enabled && offset && content) {
+        for (const { part, root } of attached) {
+          next.set(root.hash(), root);
+          members.set(part.hash(), root);
+        }
+        // A nested part in an unrecognized wrapper can still share our root.
+        for (const [key, root] of next) {
+          for (let p = root.superview(); p; p = p.superview()) {
+            if (next.has(p.hash())) { next.delete(key); break; }
+          }
+        }
+        waiting = false;
+      }
+      // Restore old roots before applying the shift to a replacement parent.
+      for (const [key, root] of roots) {
+        if (!next.has(key)) place(root, 0);
+      }
+      roots.clear();
+      for (const [key, root] of next) {
+        roots.set(key, root);
+        place(root, offset);
+      }
+    } catch (error) { report(error); }
+    finally { resolving = false; }
+  }
+
+  function remember(view) {
+    const key = view.hash();
+    if (!parts.has(key)) {
+      migrate(view);
+      // v0.2 moved the content on its own. Undo that shift if moving a parent.
+      if (view.layer().valueForKey_(marker)) roots.set(key, view);
+    }
+    parts.set(key, view);
   }
 
   function discover() {
-    for (const view of views(name)) update(view);
-    if (offset && !tracked.size && !waiting) {
-      log("Waiting for a Dynamic Island view. Try an existing Live Activity.");
+    for (const type of [name, ...companions]) {
+      for (const view of views(type)) remember(view);
+    }
+    reconcile();
+    if (offset && !roots.size && !waiting) {
+      log("Waiting for a portrait Dynamic Island view. Try an existing Live Activity.");
       waiting = true;
     }
   }
@@ -113,27 +185,45 @@
     const oldOffset = offset;
     const requested = Number(pref("offsetY"));
     offset = Number.isFinite(requested) ? Math.min(96, Math.max(0, Math.round(requested))) : 0;
-    tick();
     if (enabled && (scan || (!oldOffset && offset))) discover();
+    else reconcile();
+    if (!enabled) parts.clear();
   }
 
-  const observing = hook(name, "didMoveToWindow", (view, orig) => {
-    orig();
-    update(view);
-  });
-  // Correct layout resets in the same pass, before the next screen refresh.
-  // Keep the timer as a fallback for changes that bypass these callbacks.
-  hook(name, "layoutSubviews", (view, orig) => {
-    orig();
-    if (enabled && offset) update(view);
-  });
+  // Let native layout finish before applying a single shift to the outer host.
+  // Geometry changes inside that host must not introduce another translation.
+  function laidOut(view) {
+    if (!enabled || !offset || resolving || updating.size) return;
+    const key = view.hash();
+    const root = members.get(key);
+    if (!root) {
+      remember(view);
+      reconcile();
+    } else if (roots.has(root.hash())) {
+      const win = view.window();
+      if (!win || !portrait(win)) reconcile();
+      else place(root, offset);
+    }
+  }
+
+  let observing = true;
+  for (const type of [name, ...companions]) {
+    const ok = hook(type, "didMoveToWindow", (view, orig) => {
+      orig();
+      if (!enabled) return;
+      remember(view);
+      reconcile();
+    });
+    if (!ok) observing = false;
+    hook(type, "layoutSubviews", (view, orig) => { orig(); laidOut(view); });
+  }
   for (const selector of ["setFrame:", "setCenter:"]) {
     hook(name, selector, (view, orig, value) => {
       orig(value);
-      if (enabled && offset) update(view);
+      if (roots.has(view.hash())) laidOut(view);
     });
   }
-  every(1, tick);
+  every(1, () => { if (enabled && offset) reconcile(); });
   if (!observing) every(30, () => { if (enabled && offset) discover(); });
   onPrefs(() => refresh(false));
   onSwitch(on => { enabled = on; refresh(on); });

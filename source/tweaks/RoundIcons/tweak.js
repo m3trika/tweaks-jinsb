@@ -8,6 +8,8 @@ const widgetClass = cls("SBWidgetIcon");
 const folderClass = cls("SBFolderIcon");
 const active = new Map();
 const pending = new Map();
+const fades = new Map();
+const updating = new Set();
 let enabled = true, dock = true, folders = true, roundness = 1, scheduled = false;
 let hideShadow = false, reduceRim = false, trim = 0, stopRenewal = null;
 let warned = false;
@@ -18,7 +20,7 @@ function report(error) {
   log("Round Icons skipped an unsupported view: " + String(error));
 }
 
-function folderOwner(image) {
+function iconOwner(image) {
   if (!iconClass || !image) return null;
   for (let parent = image.superview(); parent; parent = parent.superview()) {
     if (parent.isKindOfClass_(iconClass)) return parent;
@@ -31,7 +33,7 @@ function folderOwner(image) {
 function queueFolder(image, background) {
   if (!enabled || !folders || !roundness) return;
   try {
-    const owner = folderOwner(image);
+    const owner = iconOwner(image);
     if (owner) enqueue(owner, image, background);
   } catch (error) { report(error); }
 }
@@ -160,10 +162,11 @@ function clearClip(clip) {
   const { target, original, radius, clipped } = clip;
   const layer = target.layer();
   if (layer.cornerRadius() === radius) layer.setCornerRadius_(original);
+  if (clip.curve && layer.cornerCurve() === "circular") layer.setCornerCurve_(clip.curve);
   if (!clipped && target.clipsToBounds()) target.setClipsToBounds_(false);
 }
 
-function clipFolder(entry, targets) {
+function clipArtwork(entry, targets) {
   for (const clip of entry.clips) {
     if (!targets.some(t => t.isEqual_(clip.target))) clearClip(clip);
   }
@@ -177,19 +180,38 @@ function clipFolder(entry, targets) {
     if (!clip) {
       clip = { target, original: current, clipped: target.clipsToBounds() };
       entry.clips.push(clip);
-      if (!clip.clipped) whenGone(target, "setClipsToBounds:", 0);
+      if (!clip.clipped && !entry.transient) whenGone(target, "setClipsToBounds:", 0);
     } else if (current !== clip.radius) {
       clip.original = current;
     }
     const max = Math.min(width, height) / 2;
     const base = Math.min(max, clip.original);
     clip.radius = base + (max - base) * roundness;
+    if (entry.transient && layer.respondsToSelector_("cornerCurve") &&
+        layer.respondsToSelector_("setCornerCurve:") && layer.cornerCurve() !== "circular") {
+      clip.curve = layer.cornerCurve();
+      layer.setCornerCurve_("circular");
+    }
     if (current !== clip.radius) layer.setCornerRadius_(clip.radius);
     if (!target.clipsToBounds()) target.setClipsToBounds_(true);
   }
 }
 
+function releaseFade(key) {
+  const fade = fades.get(key);
+  if (!fade) return;
+  fades.delete(key);
+  for (const clip of fade.clips) clearClip(clip);
+}
+
+function releaseOwner(key) {
+  for (const [id, fade] of fades) {
+    if (fade.owner === key) releaseFade(id);
+  }
+}
+
 function restore(key) {
+  releaseOwner(key);
   const entry = active.get(key);
   if (!entry) return;
   restoreEffects(entry);
@@ -205,10 +227,17 @@ function restore(key) {
 
 function update(view, preview, background) {
   const key = view.hash();
+  if (updating.has(key)) return;
+  updating.add(key);
+  try { applyIcon(view, key, preview, background); }
+  finally { updating.delete(key); }
+}
+
+function applyIcon(view, key, preview, background) {
   const entry = active.get(key);
   if (!enabled || !roundness || !eligible(view)) return restore(key);
   if (!preview && entry && entry.preview) preview = entry.preview;
-  if (preview && !view.isEqual_(folderOwner(preview))) preview = null;
+  if (preview && !view.isEqual_(iconOwner(preview))) preview = null;
   const image = preview || artwork(view);
   if (entry && (!image || !entry.image.isEqual_(image))) restore(key);
   if (!image) return;
@@ -233,7 +262,7 @@ function update(view, preview, background) {
     group.background = background;
     const targets = [image];
     if (background && !background.isEqual_(image) && !background.isEqual_(view)) targets.push(background);
-    clipFolder(group, targets);
+    clipArtwork(group, targets);
     updateEffects(group);
     return;
   }
@@ -262,14 +291,18 @@ function update(view, preview, background) {
   const nativeRadius = roundness < 1 && view.respondsToSelector_("iconImageCornerRadius")
     ? Math.max(0, Math.min(maxRadius, view.iconImageCornerRadius() - inset)) : 0;
   mask.setFrame_([x + inset, y + inset, width - 2 * inset, height - 2 * inset]);
-  mask.layer().setCornerRadius_(nativeRadius + (maxRadius - nativeRadius) * roundness);
+  const radius = nativeRadius + (maxRadius - nativeRadius) * roundness;
+  mask.layer().setCornerRadius_(radius);
   if (!previous || !mask.isEqual_(previous.mask)) {
     if (previous) restoreEffects(previous);
     whenGone(image, "setMaskView:", 0);
     image.setMaskView_(mask);
     active.set(key, { view, image, mask, effects: [] });
   }
-  updateEffects(active.get(key));
+  const live = active.get(key);
+  live.radius = radius + inset;
+  live.side = Math.min(width, height);
+  updateEffects(live);
 }
 
 // Wait until the icon has its final bounds and combine duplicate updates.
@@ -295,6 +328,7 @@ function enqueue(view, preview, background) {
 function refresh() {
   pending.clear();
   scheduled = false;
+  for (const key of Array.from(fades.keys())) releaseFade(key);
   const oldDock = dock, oldFolders = folders, oldRadius = roundness;
   dock = Boolean(pref("dock"));
   folders = Boolean(pref("folders") ?? true);
@@ -339,9 +373,77 @@ function refresh() {
   }
 }
 
-hook("SBIconView", "didMoveToWindow", (view, orig) => { orig(); enqueue(view); });
+// The app transition briefly owns a different image from the Home Screen.
+// Provide its target geometry before the snapshot and repair any replaced
+// artwork synchronously when the live icon takes over.
+function ensureLive(view) {
+  if (!enabled || !roundness) return;
+  try {
+    const key = view.hash();
+    if (updating.has(key)) return;
+    const entry = active.get(key);
+    if (entry?.clips) return;
+    if (!entry || !entry.image.isEqual_(artwork(view)) || !entry.mask.isEqual_(entry.image.maskView())) {
+      update(view);
+    }
+  } catch (error) { report(error); }
+}
+
+function transitionRadius(view, native) {
+  if (!enabled || !roundness || !Number.isFinite(native)) return native;
+  const key = view.hash();
+  const entry = active.get(key);
+  if (!entry?.radius || updating.has(key)) return native;
+  return Math.max(native, entry.radius);
+}
+
+function shapeFade(image) {
+  const id = image.hash();
+  try {
+    const owner = enabled && roundness && image.window() && iconOwner(image);
+    if (!owner || !eligible(owner)) return releaseFade(id);
+    const key = owner.hash();
+    if (!active.has(key)) ensureLive(owner);
+    const entry = active.get(key);
+    const [, , width, height] = image.bounds();
+    // Never crop a full-size app card or the label/badge on the outer icon.
+    if (!entry?.side || width <= 0 || height <= 0 || Math.abs(width - height) > 1
+        || width > entry.side * 2) return releaseFade(id);
+    if (fades.get(id)?.owner !== key) releaseFade(id);
+    if (!fades.has(id)) fades.set(id, { owner: key, transient: true, clips: [] });
+    clipArtwork(fades.get(id), [image]);
+  } catch (error) { report(error); }
+}
+
+hook("SBIconView", "iconImageCornerRadius", (view, orig) => transitionRadius(view, orig()));
+hook("SBIconView", "setCrossfadeCornerRadius:", (view, orig, radius) => {
+  orig(transitionRadius(view, radius));
+});
+hook("SBIconView", "iconImageSnapshot", (view, orig) => {
+  ensureLive(view);
+  return orig();
+});
+hook("SBIconView", "cleanupAfterCrossfade", (view, orig) => {
+  orig();
+  releaseOwner(view.hash());
+  ensureLive(view);
+});
+if (cls("SBIconImageCrossfadeView")) {
+  for (const method of ["didMoveToWindow", "layoutSubviews"]) {
+    hook("SBIconImageCrossfadeView", method, (image, orig) => {
+      orig();
+      shapeFade(image);
+    });
+  }
+}
+hook("SBIconView", "didMoveToWindow", (view, orig) => {
+  orig();
+  if (active.has(view.hash())) ensureLive(view);
+  enqueue(view);
+});
 hook("SBIconView", "_updateIconImageViewAnimated:", (view, orig, animated) => {
   orig(animated);
+  if (animated || active.has(view.hash())) ensureLive(view);
   enqueue(view);
 });
 if (folderImageClass) {

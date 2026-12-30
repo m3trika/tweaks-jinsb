@@ -22,6 +22,16 @@ test('catalog contains only Island Offset and Round Icons, with matching package
 let id = 0;
 class Island {
   id = ++id;
+  constructor(type = target, parent = null) {
+    this.type = type;
+    this.parent = parent;
+    this.children = [];
+    parent?.children.push(this);
+  }
+  class() { return this.type; }
+  isEqual_(v) { return this === v; }
+  subviews() { return this.children; }
+  clipsToBounds() { return Boolean(this.clipping); }
   orientation = 1;
   matrix = [0.8, 0, 0, 0.8, 7, 3];
   point = [187, 30];
@@ -35,7 +45,7 @@ class Island {
   interfaceOrientation() { return this.orientation; }
   bounds() { return this.size || [0, 0, 374, 60]; }
   superview() { return this.parent || null; }
-  isKindOfClass_(cls) { return cls === target; }
+  isKindOfClass_(cls) { return cls === this.type; }
   transform() { return [...this.matrix]; }
   setTransform_(value) { this.matrix = [...value]; this.writes++; }
   layer() { return this; }
@@ -47,11 +57,14 @@ function load(views, options = {}) {
   const state = { offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
   runInNewContext(pkg.script, {
     device: { model: 'iPhone13,1', ...options.device },
-    cls: name => options.missing ? null : name,
+    cls: name => options.missing || (name !== target && !options.companions) ? null : name,
     pref: key => { assert.equal(key, 'offsetY'); return state.offset; },
-    views: name => { assert.equal(name, target); state.scans++; return views; },
+    views: name => { state.scans++; return views.filter(v => v.type === name); },
     hook: (name, method, handler) => {
-      assert.equal(name, target);
+      if (name !== target) {
+        (state.aux ??= {})[name + method] = view => handler(view, () => {});
+        return !options.noHook;
+      }
       if (method === 'didMoveToWindow') state.move = v => handler(v, () => { state.orig = true; });
       else if (method === 'layoutSubviews') state.layout = (v, orig = () => {}) => handler(v, orig);
       else if (method === 'setCenter:') state.center = (v, point) => handler(v, p => {
@@ -216,4 +229,64 @@ test('expansion and collapse maintain the same top offset across height changes'
   }
   s.toggle(false);
   assert.equal(v.point[1], 30);
+});
+
+const backing = '_SBSystemApertureGainMapView';
+const curtain = '_SBSystemApertureMagiciansCurtainView';
+
+test('one shared shift keeps background, clip and controls aligned through repeated expansion', () => {
+  const parent = new Island('SBFTouchPassThroughView');
+  const content = new Island(target, parent), bg = new Island(backing, parent);
+  const clip = new Island(curtain, parent);
+  const material = new Island('MTMaterialView', parent);
+  const s = load([content, bg, clip], { companions: true });
+  assert.equal(parent.point[1], 70);
+  for (const height of [60, 140, 180, 90, 60, 160, 60]) {
+    s.frame(content, [0, 0, 374, height]);
+    s.layout(content);
+    s.aux[backing + 'layoutSubviews'](bg);
+    s.tick();
+    assert.equal(content.point[1], height/2);
+    assert.equal(parent.point[1], 70);
+    assert.equal(bg.writes + content.writes + clip.writes + material.writes, 0);
+  }
+  s.adjust(28);
+  assert.equal(parent.point[1], 58);
+  s.toggle(false);
+  assert.equal(parent.point[1], 30);
+  assert.deepEqual(s.logs, []);
+});
+
+test('separate decoration follows the Island, never shifts status bar or unrelated siblings', () => {
+  const host = new Island('SBFTouchPassThroughView');
+  const bg = new Island(backing, host), bar = new Island('UIStatusBar', host);
+  const main = new Island(target, host);
+  const s = load([bg, main], { companions: true });
+  assert.equal(host.writes + bar.writes, 0);
+  assert.equal(main.point[1], 70);
+  assert.equal(bg.point[1], 70);
+  main.detached = true; s.move(main);
+  assert.equal(main.point[1], 30);
+  assert.equal(bg.point[1], 30);
+  assert.equal(host.writes + bar.writes, 0);
+  assert.deepEqual(s.logs, []);
+});
+
+test('migrates the old inner offset and transfers it to a clipping parent on reparenting', () => {
+  const main = new Island(), wrap = new Island('UIView');
+  wrap.clipping = true;
+  main.point[1] = 70;
+  main.values.set('m3trikaIslandCenterV2', [0, 40]);
+  main.parent = wrap; wrap.children = [main];
+  const s = load([main]);
+  assert.equal(main.point[1], 30);
+  assert.equal(wrap.point[1], 70);
+  assert.ok(wrap.clipsToBounds());
+  main.parent = null;
+  s.move(main);
+  assert.equal(wrap.point[1], 30);
+  assert.equal(main.point[1], 70);
+  s.toggle(false);
+  assert.equal(main.point[1], 30);
+  assert.deepEqual(s.logs, []);
 });

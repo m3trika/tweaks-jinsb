@@ -93,7 +93,9 @@ function load(icons, previews = []) {
       state.renew = callback;
       return () => { delete state.renew; };
     },
-    hook: (cls, method, handler) => { hooks[method] = handler; },
+    hook: (cls, method, handler) => {
+      hooks[cls === 'SBIconImageCrossfadeView' ? 'fade.' + method : method] = handler;
+    },
     whenGone: (target, method, value) => {
       assert.ok(['setMaskView:', 'setClipsToBounds:'].includes(method));
       assert.equal(value, 0);
@@ -469,4 +471,96 @@ test('replacing a shine layer, exclusion and disable clean up rim overrides', ()
   s.toggle(false);
   assert.ok(!next.animations.size && !app.image.maskView());
   assert.equal(s.renew, undefined);
+});
+
+test('snapshot and closing handoff both see a round icon before the deferred queue runs', () => {
+  const app = new Icon(), s = load([app]), h = s.hooks;
+  const snapshot = {};
+  app.image.setMaskView_(null);
+  const result = h.iconImageSnapshot(app, () => {
+    assert.equal(app.image.maskView().radius, 30);
+    return snapshot;
+  });
+  assert.equal(result, snapshot);
+  const old = app.image;
+  h['_updateIconImageViewAnimated:'](app, () => { app.image = new View('SBIconImageView'); }, true);
+  assert.ok(!old.maskView());
+  assert.equal(app.image.maskView().radius, 30);
+  h.cleanupAfterCrossfade(app, () => app.image.setMaskView_(null));
+  assert.equal(app.image.maskView().radius, 30);
+  s.flush();
+  assert.equal(app.image.maskView().radius, 30);
+  s.toggle(false);
+  assert.equal(h.iconImageSnapshot(app, () => app.image.maskView()), null);
+});
+
+test('native transition radius follows roundness once and skips excluded locations', () => {
+  const app = new Icon(), dock = new Icon('Dock'), widget = new Icon('Root', 'SBWidgetIcon');
+  const s = load([app, widget, dock]), h = s.hooks;
+  app.iconImageCornerRadius = () => h.iconImageCornerRadius(app, () => 12);
+  assert.equal(app.iconImageCornerRadius(), 30);
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 30), 12);
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 44), 44);
+  assert.equal(h.iconImageCornerRadius(widget, () => 12), 12);
+  Object.assign(s.prefs, { roundness: 50, dock: false });
+  s.change(); s.flush();
+  assert.equal(app.iconImageCornerRadius(), 21);
+  assert.equal(app.image.maskView().radius, 21);
+  assert.equal(h.iconImageCornerRadius(dock, () => 12), 12);
+  s.toggle(false);
+  assert.equal(app.iconImageCornerRadius(), 12);
+});
+
+test('crossfade rounds the temporary icon and leaves the rectangular app card intact', () => {
+  const app = new Icon(), temp = new View('SBIconImageCrossfadeView');
+  temp.parent = app;
+  temp.window = () => !temp.detached;
+  temp.setCornerRadius_(13);
+  temp.curve = 'continuous';
+  temp.cornerCurve = () => temp.curve;
+  temp.setCornerCurve_ = value => { temp.curve = value; };
+  temp.respondsToSelector_ = name => ['cornerCurve', 'setCornerCurve:'].includes(name);
+  const s = load([app]), h = s.hooks;
+  const layout = (w, height) => h['fade.layoutSubviews'](temp, () => {
+    temp.bounds = () => [0, 0, w, height];
+  });
+  layout(375, 812);
+  assert.equal(temp.cornerRadius(), 13);
+  assert.ok(!temp.clipsToBounds());
+  layout(80, 80);
+  assert.equal(temp.cornerRadius(), 40);
+  assert.equal(temp.curve, 'circular');
+  layout(60, 60);
+  assert.equal(temp.cornerRadius(), 30);
+  assert.ok(temp.clipsToBounds());
+  assert.ok(!app.clipsToBounds());
+  h.cleanupAfterCrossfade(app, () => {});
+  assert.equal(temp.cornerRadius(), 13);
+  assert.equal(temp.curve, 'continuous');
+  assert.ok(!temp.clipsToBounds());
+  layout(60, 60);
+  h['fade.didMoveToWindow'](temp, () => { temp.detached = true; });
+  assert.ok(!temp.clipsToBounds());
+  assert.equal(temp.cornerRadius(), 13);
+  temp.detached = false;
+  layout(60, 60);
+  s.toggle(false);
+  assert.ok(!temp.clipsToBounds());
+  assert.equal(temp.cornerRadius(), 13);
+});
+
+test('transition starts before queued attachment and respects native masks on reuse', () => {
+  const app = new Icon(), temp = new View('SBIconImageCrossfadeView');
+  temp.parent = app;
+  temp.window = () => true;
+  const s = load([]), h = s.hooks;
+  h.didMoveToWindow(app, () => {});
+  h['fade.didMoveToWindow'](temp, () => {});
+  assert.equal(temp.cornerRadius(), 30);
+  assert.equal(app.image.maskView().radius, 30);
+  const external = new View();
+  h.cleanupAfterCrossfade(app, () => app.image.setMaskView_(external));
+  s.flush();
+  assert.equal(app.image.maskView(), external);
+  assert.equal(temp.cornerRadius(), 0);
 });
