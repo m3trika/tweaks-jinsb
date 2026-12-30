@@ -1,6 +1,6 @@
 # Round Icons for jinsb
 
-<img src="icons/com.m3trika.roundicons.png" width="88" alt="Round Icons">
+<img src="icon.png" width="88" alt="m3trika's GitHub avatar">
 
 Give Home Screen apps a circular shape and keep badges and names outside the circle. The Dock is optional. Widgets and folder previews keep their normal shape.
 
@@ -18,8 +18,13 @@ Open **m3trika → Home Screen → Round Icons** and tap **GET**. Adjust the set
 | --- | --- | --- |
 | Roundness | 100% | A full circle at 100%, original shape at 0% |
 | Include Dock | On | Apply the same shape to Dock apps |
+| Hide Liquid Glass shadow | Off | Hide supported drop shadows on rounded icons |
 
-Switch the tweak off to remove its masks. It skips artwork with a pre-existing mask. The script runs locally and makes no network requests.
+Switch the tweak off or set roundness to 0% to restore the original appearance. It skips artwork with a pre-existing mask. The script runs locally and makes no network requests.
+
+The shadow switch covers exposed layer shadows and separate shadow views. It leaves highlights, labels and badges intact. Shadows baked into icon images may remain visible. If jinsb closes unexpectedly, shadow overrides expire within a minute of active animation time.
+
+Already using 1.0.0? Refresh **Sources**, choose **UPDATE** for Round Icons, then restart jinsb to load the new script.
 
 ## Compatibility
 

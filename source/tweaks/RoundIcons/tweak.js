@@ -8,6 +8,7 @@ const folderClass = cls("SBFolderIcon");
 const active = new Map();
 const pending = new Map();
 let enabled = true, dock = true, roundness = 1, scheduled = false;
+let hideShadow = false, stopRenewal = null;
 let warned = false;
 
 function report(error) {
@@ -45,9 +46,69 @@ function artwork(view) {
   return null;
 }
 
+// A constant presentation value preserves SpringBoard's underlying opacity.
+// The override expires by itself if jinsb stops without calling onSwitch.
+const shadowKey = "com.m3trika.roundicons.shadow";
+let transparent = null;
+
+function suppress(layer, property) {
+  if (!transparent) {
+    transparent = {};
+    for (const key of ["shadowOpacity", "opacity"]) {
+      const animation = cls("CABasicAnimation").animationWithKeyPath_(key);
+      animation.setFromValue_(0);
+      animation.setToValue_(0);
+      animation.setDuration_(60);
+      transparent[key] = animation;
+    }
+  }
+  layer.addAnimation_forKey_(transparent[property], shadowKey);
+}
+
+function restoreShadows(entry) {
+  for (const { layer } of entry.shadows) {
+    try { layer.removeAnimationForKey_(shadowKey); } catch (error) { report(error); }
+  }
+  entry.shadows = [];
+}
+
+function updateShadows(entry) {
+  if (!hideShadow) return restoreShadows(entry);
+  const targets = [];
+  function add(layer, property) {
+    if (layer && !targets.some(t => t.layer.isEqual_(layer))) targets.push({ layer, property });
+  }
+  const { view, image } = entry;
+  const hosts = [view, image];
+  if (view.respondsToSelector_("contentContainerView")) hosts.push(view.contentContainerView());
+  for (const host of hosts) {
+    if (!host) continue;
+    const layer = host.layer();
+    if (layer.shadowOpacity() > 0) add(layer, "shadowOpacity");
+    // Only touch a separate image if the icon identifies it as its shadow.
+    const named = [];
+    for (const selector of ["shadowView", "shadowImageView"]) {
+      if (host.respondsToSelector_(selector)) named.push(host.call(selector));
+    }
+    for (const child of host.subviews()) {
+      const name = String(child.class());
+      if (/Badge|Label/.test(name) || child.isEqual_(image)) continue;
+      if (/Shadow(Image)?View$/.test(name) || named.some(v => v && child.isEqual_(v))) {
+        add(child.layer(), "opacity");
+      }
+    }
+  }
+  for (const old of entry.shadows) {
+    if (!targets.some(t => t.layer.isEqual_(old.layer))) old.layer.removeAnimationForKey_(shadowKey);
+  }
+  entry.shadows = targets;
+  for (const target of targets) suppress(target.layer, target.property);
+}
+
 function restore(key) {
   const entry = active.get(key);
   if (!entry) return;
+  restoreShadows(entry);
   const current = entry.image.maskView();
   if (current && current.isEqual_(entry.mask)) entry.image.setMaskView_(null);
   active.delete(key);
@@ -67,11 +128,11 @@ function update(view) {
   let mask = image.maskView();
   const previous = active.get(key);
   if (mask && (!previous || !mask.isEqual_(previous.mask))) {
-    active.delete(key); // a different customization owns this mask
+    restore(key); // a different customization owns this mask
     return;
   }
   if (!mask) {
-    if (image.layer().mask()) return;
+    if (image.layer().mask()) return restore(key);
     mask = View.new();
     mask.setBackgroundColor_(solid);
     mask.setUserInteractionEnabled_(false);
@@ -83,10 +144,12 @@ function update(view) {
   mask.setFrame_([x, y, width, height]);
   mask.layer().setCornerRadius_(nativeRadius + (maxRadius - nativeRadius) * roundness);
   if (!previous || !mask.isEqual_(previous.mask)) {
+    if (previous) restoreShadows(previous);
     whenGone(image, "setMaskView:", 0);
     image.setMaskView_(mask);
-    active.set(key, { view, image, mask });
+    active.set(key, { view, image, mask, shadows: [] });
   }
+  updateShadows(active.get(key));
 }
 
 // Wait until the icon has its final bounds and combine duplicate updates.
@@ -111,6 +174,21 @@ function refresh() {
   const oldDock = dock, oldRadius = roundness;
   dock = Boolean(pref("dock"));
   roundness = enabled ? Math.min(100, Math.max(0, Number(pref("roundness")))) / 100 : 0;
+  hideShadow = roundness > 0 && Boolean(pref("hideShadow"));
+  if (!hideShadow && stopRenewal) {
+    stopRenewal();
+    stopRenewal = null;
+  }
+  if (hideShadow && !stopRenewal) {
+    stopRenewal = every(30, () => {
+      if (!enabled || !hideShadow) return;
+      for (const entry of active.values()) {
+        try {
+          for (const target of entry.shadows) suppress(target.layer, target.property);
+        } catch (error) { report(error); }
+      }
+    });
+  }
   if (!roundness) {
     for (const key of Array.from(active.keys())) {
       try { restore(key); } catch (error) { report(error); }

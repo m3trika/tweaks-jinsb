@@ -5,12 +5,12 @@
   {
    "id": "com.m3trika.roundicons",
    "name": "Round Icons",
-   "version": "1.0.0",
+   "version": "1.1.0",
    "author": "m3trika",
-   "description": "Circular Home Screen app icons. Adjust the corners or leave the Dock unchanged.",
+   "description": "Round Home Screen app icons with optional Liquid Glass shadow removal and Dock support.",
    "section": "Home Screen",
-   "file": "packages/com.m3trika.roundicons-1.0.0.json",
-   "sha256": "47d1c4ebede8acd8d4835aa0d8386dec22bdeddb46f49d312c571b5bb0151c8e",
+   "file": "packages/com.m3trika.roundicons-1.1.0.json",
+   "sha256": "f0699c275132fbacae5bff98b9bf8d8b95483d1b8a10b5ede92e92217aefe961",
    "icon": "icons/com.m3trika.roundicons.png"
   }
  ],

@@ -10,6 +10,7 @@ const entry = catalog.packages[0];
 const pkg = JSON.parse(read(entry.file));
 
 test('installable package and icons match their source files', () => {
+  assert.deepEqual(catalog.packages.map(p => p.id), ['com.m3trika.roundicons']);
   assert.equal(createHash('sha256').update(read(entry.file)).digest('hex'), entry.sha256);
   const source = 'source/tweaks/RoundIcons/';
   assert.deepEqual(pkg, { ...JSON.parse(read(source + 'package.json')), script: read(source + 'tweak.js').toString() });
@@ -21,6 +22,13 @@ test('installable package and icons match their source files', () => {
 
 let id = 0;
 class View {
+  animations = new Map();
+  shadow = 0;
+  class() { return this.type; }
+  subviews() { return []; }
+  shadowOpacity() { return this.shadow; }
+  addAnimation_forKey_(a, key) { this.animations.set(key, { ...a }); }
+  removeAnimationForKey_(key) { this.animations.delete(key); }
   constructor(type = 'UIView') { this.type = type; this.id = ++id; }
   hash() { return this.id; }
   isEqual_(other) { return this === other; }
@@ -58,12 +66,27 @@ function load(icons) {
   const timers = [], hooks = {}, prefs = Object.fromEntries(pkg.prefs.map(p => [p.key, p.default]));
   const state = { hooks, prefs, flush() { while (timers.length) timers.shift()(); } };
   runInNewContext(pkg.script, {
-    cls: name => ({ UIView: { new: () => new View() }, UIColor: { blackColor: () => 'black' } }[name] || name),
+    cls: name => ({
+      UIView: { new: () => new View() },
+      UIColor: { blackColor: () => 'black' },
+      CABasicAnimation: { animationWithKeyPath_: property => ({
+        property,
+        setFromValue_(value) { this.from = value; },
+        setToValue_(value) { this.to = value; },
+        setDuration_(seconds) { this.duration = seconds; }
+      }) }
+    }[name] || name),
     views: name => name === 'SBIconView' ? icons.slice(0, 64) : [{ subviews: () => icons }],
     pref: key => prefs[key],
     onPrefs: fn => { state.change = fn; },
     onSwitch: fn => { state.toggle = fn; },
     after: (delay, callback) => timers.push(callback),
+    every: (delay, callback) => {
+      assert.equal(delay, 30);
+      assert.equal(state.renew, undefined);
+      state.renew = callback;
+      return () => { delete state.renew; };
+    },
     hook: (cls, method, handler) => { hooks[method] = handler; },
     whenGone: (target, method, value) => {
       assert.equal(method, 'setMaskView:');
@@ -74,6 +97,75 @@ function load(icons) {
   state.flush();
   return state;
 }
+
+const shadowKey = 'com.m3trika.roundicons.shadow';
+test('shadow hiding is opt-in and reversible without overwriting system values', () => {
+  const app = new Icon(), dock = new Icon('Dock'), widget = new Icon('Root', 'SBWidgetIcon');
+  app.shadow = 0.4;
+  app.image.shadow = dock.shadow = widget.shadow = 0.55;
+  app.animations.set('stock', 'keep');
+  const s = load([app, dock, widget]);
+  assert.equal(s.renew, undefined);
+  assert.equal(app.animations.has(shadowKey), false);
+  s.prefs.hideShadow = true;
+  s.change(); s.flush();
+  for (const layer of [app, app.image, dock]) {
+    const a = layer.animations.get(shadowKey);
+    assert.equal(a.property, 'shadowOpacity');
+    assert.equal(a.from, 0);
+    assert.equal(a.to, 0);
+    assert.equal(a.duration, 60);
+  }
+  assert.equal(widget.animations.size, 0);
+  app.shadow = 0.7;
+  app.animations.delete(shadowKey);
+  s.renew();
+  assert.ok(app.animations.has(shadowKey));
+  s.prefs.dock = false;
+  s.change(); s.flush();
+  assert.equal(dock.animations.size, 0);
+  s.prefs.hideShadow = false;
+  s.change(); s.flush();
+  assert.equal(s.renew, undefined);
+  assert.equal(app.shadow, 0.7);
+  assert.deepEqual([...app.animations], [['stock', 'keep']]);
+  assert.equal(app.image.animations.size, 0);
+  assert.equal(app.image.maskView().radius, 30);
+});
+
+test('only identified shadow views are hidden and cleanup handles reuse and disable', () => {
+  const app = new Icon(), container = new View();
+  const shadow = new View('SBIconShadowView'), named = new View('UIImageView');
+  const untouched = ['UIImageView', 'SBBadgeShadowView', 'SBIconLabelShadowView'].map(t => new View(t));
+  app.contentContainerView = () => container;
+  container.subviews = () => [shadow, named, ...untouched];
+  container.shadowImageView = () => named;
+  const s = load([app]);
+  s.prefs.hideShadow = true;
+  s.change(); s.flush();
+  assert.equal(shadow.animations.get(shadowKey).property, 'opacity');
+  assert.equal(named.animations.get(shadowKey).property, 'opacity');
+  assert.ok(untouched.every(v => !v.animations.size));
+  container.subviews = () => [shadow];
+  s.hooks.didMoveToWindow(app, () => {}); s.flush();
+  assert.equal(named.animations.size, 0);
+  app.image.setMaskView_(new View());
+  s.hooks.didMoveToWindow(app, () => {}); s.flush();
+  assert.equal(shadow.animations.size, 0);
+  app.image.setMaskView_(null);
+  s.hooks.didMoveToWindow(app, () => {}); s.flush();
+  assert.ok(shadow.animations.has(shadowKey));
+  s.prefs.roundness = 0;
+  s.change(); s.flush();
+  assert.equal(shadow.animations.size, 0);
+  assert.equal(s.renew, undefined);
+  s.prefs.roundness = 100;
+  s.change(); s.flush();
+  assert.ok(shadow.animations.has(shadowKey));
+  s.toggle(false);
+  assert.equal(shadow.animations.size, 0);
+  assert.equal(s.renew, undefined);
+});
 
 test('rounds artwork past the first 64 results and leaves other content alone', () => {
   const apps = Array.from({ length: 75 }, () => new Icon('RootWithWidgets'));
