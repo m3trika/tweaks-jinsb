@@ -3,14 +3,26 @@
  "description": "Home Screen tweaks for jinsb.",
  "packages": [
   {
+   "id": "com.m3trika.islandoffset",
+   "name": "Island Offset",
+   "version": "0.1.0",
+   "author": "m3trika",
+   "description": "Move an existing Dynamic Island below the notch in portrait. Experimental, requires an active Island.",
+   "section": "Status Bar",
+   "only": "bar",
+   "file": "packages/com.m3trika.islandoffset-0.1.0.json",
+   "sha256": "8eec641bbcc57057db07319c89591d3c3924a5f39e82fae1d9a645aeac849f65",
+   "icon": "icons/com.m3trika.islandoffset.png"
+  },
+  {
    "id": "com.m3trika.roundicons",
    "name": "Round Icons",
-   "version": "1.1.0",
+   "version": "1.2.0",
    "author": "m3trika",
-   "description": "Round Home Screen app icons with optional Liquid Glass shadow removal and Dock support.",
+   "description": "Round app icons and folders on the Home Screen, inside folders and in the Dock. Optionally hide Liquid Glass shadows.",
    "section": "Home Screen",
-   "file": "packages/com.m3trika.roundicons-1.1.0.json",
-   "sha256": "f0699c275132fbacae5bff98b9bf8d8b95483d1b8a10b5ede92e92217aefe961",
+   "file": "packages/com.m3trika.roundicons-1.2.0.json",
+   "sha256": "058eca7554cdd047a81410b3fe15c835aee9aa5cb41f0a74b9b85a1187ac0d95",
    "icon": "icons/com.m3trika.roundicons.png"
   }
  ],

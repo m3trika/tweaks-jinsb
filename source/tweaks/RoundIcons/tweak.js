@@ -3,11 +3,12 @@ const View = cls("UIView");
 const solid = cls("UIColor").blackColor();
 const iconClass = cls("SBIconView");
 const imageClass = cls("SBIconImageView");
+const folderImageClass = cls("SBFolderIconImageView");
 const widgetClass = cls("SBWidgetIcon");
 const folderClass = cls("SBFolderIcon");
 const active = new Map();
 const pending = new Map();
-let enabled = true, dock = true, roundness = 1, scheduled = false;
+let enabled = true, dock = true, folders = true, roundness = 1, scheduled = false;
 let hideShadow = false, stopRenewal = null;
 let warned = false;
 
@@ -21,11 +22,13 @@ function eligible(view) {
   if (!view.window()) return false;
   const location = String(view.location());
   const inDock = location === "SBIconLocationDock" || location === "SBIconLocationFloatingDock";
-  if (!(location.startsWith("SBIconLocationRoot") || (dock && inDock))) return false;
+  const insideFolder = location === "SBIconLocationFolder";
+  if (!(location.startsWith("SBIconLocationRoot") || (dock && inDock) || (folders && insideFolder))) return false;
   const icon = view.icon();
   if (!icon || (widgetClass && icon.isKindOfClass_(widgetClass))) return false;
-  if (folderClass && icon.isKindOfClass_(folderClass)) return false;
-  return !view.respondsToSelector_("isFolderIcon") || !view.isFolderIcon();
+  if (folders) return true;
+  return !(folderClass && icon.isKindOfClass_(folderClass))
+    && !(view.respondsToSelector_("isFolderIcon") && view.isFolderIcon());
 }
 
 function artwork(view) {
@@ -34,13 +37,14 @@ function artwork(view) {
     const image = view.call(selector);
     if (image && !image.isEqual_(view)) return image;
   }
-  if (!imageClass) return null;
+  if (!imageClass && !folderImageClass) return null;
   const hosts = [view];
   if (view.respondsToSelector_("contentContainerView")) hosts.push(view.contentContainerView());
   for (const host of hosts) {
     if (!host) continue;
     for (const child of host.subviews()) {
-      if (child.isKindOfClass_(imageClass)) return child;
+      if (folderImageClass && child.isKindOfClass_(folderImageClass)) return child;
+      if (imageClass && child.isKindOfClass_(imageClass)) return child;
     }
   }
   return null;
@@ -171,8 +175,9 @@ function enqueue(view) {
 function refresh() {
   pending.clear();
   scheduled = false;
-  const oldDock = dock, oldRadius = roundness;
+  const oldDock = dock, oldFolders = folders, oldRadius = roundness;
   dock = Boolean(pref("dock"));
+  folders = Boolean(pref("folders") ?? true);
   roundness = enabled ? Math.min(100, Math.max(0, Number(pref("roundness")))) / 100 : 0;
   hideShadow = roundness > 0 && Boolean(pref("hideShadow"));
   if (!hideShadow && stopRenewal) {
@@ -196,7 +201,7 @@ function refresh() {
     return;
   }
   for (const entry of active.values()) enqueue(entry.view);
-  if (active.size && oldRadius && dock === oldDock) return;
+  if (active.size && oldRadius && dock === oldDock && folders === oldFolders) return;
   // A single views() result is capped. Include the children of each icon list.
   for (const view of views("SBIconView")) enqueue(view);
   if (iconClass) {

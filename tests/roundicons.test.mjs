@@ -6,11 +6,10 @@ import { runInNewContext } from 'node:vm';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 const catalog = JSON.parse(read('repo.json'));
-const entry = catalog.packages[0];
+const entry = catalog.packages.find(p => p.id === 'com.m3trika.roundicons');
 const pkg = JSON.parse(read(entry.file));
 
 test('installable package and icons match their source files', () => {
-  assert.deepEqual(catalog.packages.map(p => p.id), ['com.m3trika.roundicons']);
   assert.equal(createHash('sha256').update(read(entry.file)).digest('hex'), entry.sha256);
   const source = 'source/tweaks/RoundIcons/';
   assert.deepEqual(pkg, { ...JSON.parse(read(source + 'package.json')), script: read(source + 'tweak.js').toString() });
@@ -169,7 +168,8 @@ test('only identified shadow views are hidden and cleanup handles reuse and disa
 
 test('rounds artwork past the first 64 results and leaves other content alone', () => {
   const apps = Array.from({ length: 75 }, () => new Icon('RootWithWidgets'));
-  const skipped = [new Icon('Root', 'SBWidgetIcon'), new Icon('Root', 'SBFolderIcon'), new Icon('AppLibrary'), new Icon('Folder')];
+  const skipped = [new Icon('Root', 'SBWidgetIcon'), new Icon('Folder', 'SBWidgetIcon'),
+    new Icon('AppLibrary'), new Icon('AppLibrary', 'SBFolderIcon'), new Icon('FolderSuggestion')];
   const s = load([...apps, ...skipped]);
   for (const app of apps) {
     assert.equal(app.maskView(), undefined);
@@ -181,6 +181,62 @@ test('rounds artwork past the first 64 results and leaves other content alone', 
   s.toggle(true);
   s.flush();
   assert.ok(apps.every(app => app.image.maskView()));
+});
+
+test('rounds folder previews and contents by default and restores both independently of the Dock', () => {
+  const app = new Icon(), folder = new Icon('Root', 'SBFolderIcon'), inside = new Icon('Folder');
+  const dock = new Icon('Dock', 'SBFolderIcon'), reported = new Icon('RootWithWidgets');
+  reported.isFolderIcon = () => true;
+  const groups = [folder, inside, dock, reported];
+  const s = load([app, ...groups]);
+  assert.equal(s.prefs.folders, true);
+  assert.ok(groups.every(v => v.image.maskView().radius === 30 && !v.maskView()));
+  s.prefs.folders = false;
+  s.change(); s.flush();
+  assert.ok(groups.every(v => !v.image.maskView()));
+  assert.equal(app.image.maskView().radius, 30);
+  Object.assign(s.prefs, { folders: true, roundness: 50, dock: false });
+  s.change(); s.flush();
+  assert.ok(!dock.image.maskView());
+  for (const v of [folder, inside, reported]) assert.equal(v.image.maskView().radius, 21);
+  s.prefs.dock = true;
+  s.change(); s.flush();
+  assert.equal(dock.image.maskView().radius, 21);
+  s.toggle(false);
+  assert.ok(groups.every(v => !v.image.maskView()));
+});
+
+test('uses folder artwork without masking badges or miniatures, including after opening and closing', () => {
+  const folder = new Icon('Root', 'SBFolderIcon'), inside = new Icon('Folder');
+  const badge = new View('SBBadgeView'), miniature = new View('SBIconImageView');
+  const preview = new View('SBFolderIconImageView'), host = new View();
+  preview.subviews = () => [miniature];
+  preview.shadow = 0.6;
+  folder.iconImageView = undefined;
+  folder.subviews = () => [badge, host];
+  folder.contentContainerView = () => host;
+  host.subviews = () => [preview];
+  const s = load([folder]);
+  s.prefs.hideShadow = true;
+  s.change(); s.flush();
+  assert.equal(preview.maskView().radius, 30);
+  assert.ok(preview.animations.has(shadowKey));
+  for (const v of [badge, miniature, host, folder]) assert.ok(!v.maskView());
+  const attach = (view, attached) => {
+    s.hooks.didMoveToWindow(view, () => { view.detached = !attached; });
+    s.flush();
+  };
+  attach(folder, false);
+  attach(inside, true);
+  assert.ok(!preview.maskView() && !preview.animations.size);
+  assert.equal(inside.image.maskView().radius, 30);
+  attach(inside, false);
+  attach(folder, true);
+  assert.ok(!inside.image.maskView());
+  assert.equal(preview.maskView().radius, 30);
+  s.prefs.folders = false;
+  s.change(); s.flush();
+  assert.ok(!preview.maskView() && !preview.animations.size);
 });
 
 test('roundness, dock switch, and zero restore', () => {

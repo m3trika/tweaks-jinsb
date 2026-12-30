@@ -1,0 +1,13 @@
+{
+  "id": "com.m3trika.islandoffset",
+  "name": "Island Offset",
+  "version": "0.1.0",
+  "author": "m3trika",
+  "description": "Move an existing Dynamic Island below the notch in portrait. Experimental, requires an active Island.",
+  "section": "Status Bar",
+  "only": "bar",
+  "prefs": [
+    { "key": "offsetY", "title": "Move down (pt)", "kind": "slider", "default": 40, "min": 0, "max": 96, "step": 1 },
+    { "kind": "note", "title": "Requires an iPhone already showing a Dynamic Island. Start at 40 pt and adjust for the notch. Set to 0 or turn off before closing jinsb to restore the position. Landscape stays unchanged." }
+  ]
+}

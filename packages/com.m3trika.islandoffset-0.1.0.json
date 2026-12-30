@@ -1,0 +1,25 @@
+{
+ "id": "com.m3trika.islandoffset",
+ "name": "Island Offset",
+ "version": "0.1.0",
+ "author": "m3trika",
+ "description": "Move an existing Dynamic Island below the notch in portrait. Experimental, requires an active Island.",
+ "section": "Status Bar",
+ "only": "bar",
+ "prefs": [
+  {
+   "key": "offsetY",
+   "title": "Move down (pt)",
+   "kind": "slider",
+   "default": 40,
+   "min": 0,
+   "max": 96,
+   "step": 1
+  },
+  {
+   "kind": "note",
+   "title": "Requires an iPhone already showing a Dynamic Island. Start at 40 pt and adjust for the notch. Set to 0 or turn off before closing jinsb to restore the position. Landscape stays unchanged."
+  }
+ ],
+ "script": "// Island Offset moves the existing UIKit container, including its interactive content.\n// It never changes the device model, display cutout, status bar or safe-area insets.\n(() => {\n  const name = \"SBSystemApertureContainerView\";\n  if (!String(device.model).startsWith(\"iPhone\") || device.duo) {\n    log(\"Island Offset requires a standard iPhone display.\");\n    return;\n  }\n  const container = cls(name);\n  if (!container) {\n    log(\"No supported Dynamic Island container. Island Offset cannot create an Island.\");\n    return;\n  }\n\n  const tracked = new Map();\n  const marker = \"m3trikaIslandOffsetV1\";\n  let enabled = true, offset = 0, warned = false, waiting = false;\n\n  function report(error) {\n    if (warned) return;\n    warned = true;\n    log(\"Island Offset skipped an unsupported layout: \" + String(error));\n  }\n\n  function portrait(win) {\n    const scene = win.windowScene();\n    const orientation = scene && scene.respondsToSelector_(\"interfaceOrientation\") && scene.interfaceOrientation();\n    if (orientation) return orientation === 1;\n    const [, , width, height] = win.bounds();\n    return width > 0 && height > width;\n  }\n\n  function topLevel(view) {\n    for (let parent = view.superview(); parent; parent = parent.superview()) {\n      if (parent.isKindOfClass_(container)) return false;\n    }\n    return true;\n  }\n\n  function position(view, amount) {\n    const t = view.transform();\n    if (!Array.isArray(t) || t.length !== 6 || !t.every(Number.isFinite)) return;\n    // Keep the baseline on the layer so restarting the script cannot stack shifts.\n    // If iOS has supplied a different translation, that is the new baseline.\n    const layer = view.layer();\n    const last = layer.valueForKey_(marker);\n    const ours = Array.isArray(last) && last.length === 2 && last.every(Number.isFinite)\n      && Math.abs(t[5] - last[1]) < 0.001;\n    const baseline = ours ? last[0] : t[5];\n    const y = baseline + amount;\n    if (amount && ours && Math.abs(y - t[5]) < 0.001) return;\n    if (!amount && !last) return;\n    if (amount) layer.setValue_forKey_([baseline, y], marker);\n    if (Math.abs(t[5] - y) >= 0.001) {\n      // Preserve current scale, rotation, and horizontal translation.\n      view.setTransform_([t[0], t[1], t[2], t[3], t[4], y]);\n    }\n    if (!amount) layer.setValue_forKey_(null, marker);\n  }\n\n  function update(view) {\n    try {\n      const key = view.hash();\n      const win = enabled && offset ? view.window() : null;\n      if (!win || !topLevel(view)) {\n        position(view, 0);\n        tracked.delete(key);\n        return;\n      }\n      tracked.set(key, view);\n      waiting = false;\n      position(view, portrait(win) ? offset : 0);\n    } catch (error) { report(error); }\n  }\n\n  function tick() {\n    for (const view of tracked.values()) update(view);\n  }\n\n  function discover() {\n    for (const view of views(name)) update(view);\n    if (offset && !tracked.size && !waiting) {\n      log(\"Waiting for a Dynamic Island view. Try an existing Live Activity.\");\n      waiting = true;\n    }\n  }\n\n  function refresh(scan) {\n    const oldOffset = offset;\n    const requested = Number(pref(\"offsetY\"));\n    offset = Number.isFinite(requested) ? Math.min(96, Math.max(0, Math.round(requested))) : 0;\n    tick();\n    if (enabled && (scan || (!oldOffset && offset))) discover();\n  }\n\n  const observing = hook(name, \"didMoveToWindow\", (view, orig) => {\n    orig();\n    update(view);\n  });\n  // Recheck attached containers after rotation or a system layout reset.\n  // Avoid searching the full view tree on every tick.\n  every(1, tick);\n  if (!observing) every(30, () => { if (enabled && offset) discover(); });\n  onPrefs(() => refresh(false));\n  onSwitch(on => { enabled = on; refresh(on); });\n  refresh(true);\n})();\n"
+}
