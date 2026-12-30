@@ -24,14 +24,16 @@ class Island {
   id = ++id;
   orientation = 1;
   matrix = [0.8, 0, 0, 0.8, 7, 3];
+  point = [187, 30];
   writes = 0;
+  center() { return [...this.point]; }
+  setCenter_(value) { this.point = [...value]; this.writes++; this.onSet?.(); }
   values = new Map();
   hash() { return this.id; }
-  window() { return this.detached ? null : this; }
-  windowScene() { return this; }
+  window() { return this.detached ? null : { windowScene: () => this, bounds: () => this.rect || [0, 0, 375, 812] }; }
   respondsToSelector_(name) { return name === 'interfaceOrientation'; }
   interfaceOrientation() { return this.orientation; }
-  bounds() { return this.rect || [0, 0, 375, 812]; }
+  bounds() { return this.size || [0, 0, 374, 60]; }
   superview() { return this.parent || null; }
   isKindOfClass_(cls) { return cls === target; }
   transform() { return [...this.matrix]; }
@@ -50,8 +52,17 @@ function load(views, options = {}) {
     views: name => { assert.equal(name, target); state.scans++; return views; },
     hook: (name, method, handler) => {
       assert.equal(name, target);
-      assert.equal(method, 'didMoveToWindow');
-      state.move = v => handler(v, () => { state.orig = true; });
+      if (method === 'didMoveToWindow') state.move = v => handler(v, () => { state.orig = true; });
+      else if (method === 'layoutSubviews') state.layout = (v, orig = () => {}) => handler(v, orig);
+      else if (method === 'setCenter:') state.center = (v, point) => handler(v, p => {
+        v.point = [...p];
+      }, point);
+      else if (method === 'setFrame:') state.frame = (v, frame) => handler(v, f => {
+        assert.equal(f, frame);
+        v.size = [0, 0, f[2], f[3]];
+        v.point = [f[0] + f[2]/2, f[1] + f[3]/2];
+      }, frame);
+      else assert.fail(method);
       return !options.noHook;
     },
     every: (delay, callback) => { state[delay === 1 ? 'tick' : 'discover'] = callback; },
@@ -65,19 +76,22 @@ function load(views, options = {}) {
 test('default +40, slider and repeated refreshes preserve the original transform', () => {
   const view = new Island(), original = view.transform();
   const s = load([view]);
-  assert.deepEqual(view.matrix, [0.8, 0, 0, 0.8, 7, 43]);
+  assert.deepEqual(view.matrix, original);
+  assert.deepEqual(view.point, [187, 70]);
   for (let i = 0; i < 10; i++) s.tick();
   assert.equal(view.writes, 1);
   s.adjust(51);
-  assert.equal(view.matrix[5], 54);
+  assert.equal(view.point[1], 81);
   assert.equal(s.scans, 1);
   s.adjust(500);
-  assert.equal(view.matrix[5], 99);
+  assert.equal(view.point[1], 126);
   s.adjust(0);
+  assert.deepEqual(view.point, [187, 30]);
   assert.deepEqual(view.matrix, original);
   s.adjust(35);
-  assert.equal(view.matrix[5], 38);
+  assert.equal(view.point[1], 65);
   s.toggle(false);
+  assert.deepEqual(view.point, [187, 30]);
   assert.deepEqual(view.matrix, original);
   assert.equal(view.values.size, 0);
 });
@@ -86,17 +100,19 @@ test('rotation, attachment, new system baseline and switch cleanup', () => {
   const v = new Island(), s = load([]);
   assert.ok(s.logs[0].includes('Waiting'));
   s.move(v); assert.ok(s.orig);
-  assert.equal(v.matrix[5], 43);
+  assert.equal(v.point[1], 70);
   v.orientation = 3; s.tick();
-  assert.equal(v.matrix[5], 3);
+  assert.equal(v.point[1], 30);
   v.orientation = 0; v.rect = [0, 0, 812, 375]; s.tick();
-  assert.equal(v.matrix[5], 3);
+  assert.equal(v.point[1], 30);
   v.orientation = 1; s.tick();
-  assert.equal(v.matrix[5], 43);
+  assert.equal(v.point[1], 70);
   v.matrix = [1, 0, 0, 1, 12, 9];
   s.tick();
-  assert.equal(v.matrix[5], 49);
+  assert.equal(v.matrix[5], 9);
+  assert.equal(v.point[1], 70);
   v.detached = true; s.move(v);
+  assert.equal(v.point[1], 30);
   assert.deepEqual(v.matrix, [1, 0, 0, 1, 12, 9]);
   v.detached = false; s.move(v);
   v.matrix[5] = 17;
@@ -110,9 +126,9 @@ test('does not shift nested islands twice or stack offsets after a script restar
   load([parent, child]);
   assert.equal(child.writes, 0);
   load([parent], { offset: 55 });
-  assert.equal(parent.matrix[5], 58);
+  assert.equal(parent.point[1], 85);
   load([parent], { offset: 0 });
-  assert.equal(parent.matrix[5], 3);
+  assert.equal(parent.point[1], 30);
 });
 
 test('no effect on unsupported hardware or if the Island class is absent', () => {
@@ -131,9 +147,73 @@ test('fallback discovery picks up a later view and does nothing while disabled',
   const v = new Island();
   views.push(v);
   s.discover();
-  assert.equal(v.matrix[5], 43);
+  assert.equal(v.point[1], 70);
   s.toggle(false); s.discover();
-  assert.equal(v.matrix[5], 3);
+  assert.equal(v.point[1], 30);
   s.toggle(true);
-  assert.equal(v.matrix[5], 43);
+  assert.equal(v.point[1], 70);
+});
+
+test('system resets and relative translations do not erase or stack the offset', () => {
+  const v = new Island(), s = load([v]);
+  for (let i = 1; i <= 80; i++) {
+    v.matrix[5] += 1;
+    s.layout(v);
+    s.tick();
+    assert.equal(v.matrix[5], 3 + i);
+    assert.deepEqual(v.point, [187, 70]);
+  }
+  v.matrix = [1, 0, 0, 1, 0, 0];
+  assert.equal(v.point[1], 70);
+  assert.equal(v.writes, 1);
+  s.toggle(false);
+  assert.deepEqual(v.point, [187, 30]);
+  assert.equal(v.matrix[5], 0);
+});
+
+test('layout and frame resets are corrected before the timer, including nested layout', () => {
+  const v = new Island(), s = load([v]);
+  v.onSet = () => { s.center(v, v.point); s.layout(v); };
+  s.center(v, [183, 30]);
+  assert.deepEqual(v.point, [183, 70]);
+  s.layout(v, () => { v.point = [180, 30]; });
+  assert.deepEqual(v.point, [180, 70]);
+  s.frame(v, [0, 0, 380, 64]);
+  assert.deepEqual(v.point, [190, 72]);
+  v.point[1] += 1;
+  s.layout(v);
+  assert.deepEqual(v.point, [190, 73]);
+  s.adjust(20);
+  assert.deepEqual(v.point, [190, 53]);
+  s.toggle(false);
+  assert.deepEqual(v.point, [190, 33]);
+  s.frame(v, [0, 0, 380, 64]);
+  assert.deepEqual(v.point, [190, 32]);
+  assert.deepEqual(s.logs, []);
+});
+
+test('upgrade removes only a matching legacy transform', () => {
+  for (const y of [43, 7]) {
+    const v = new Island();
+    v.matrix[5] = y;
+    v.values.set('m3trikaIslandOffsetV1', [3, 43]);
+    const s = load([v]);
+    assert.deepEqual(v.matrix, [0.8, 0, 0, 0.8, 7, y === 43 ? 3 : y]);
+    assert.equal(v.point[1], 70);
+    s.toggle(false);
+    assert.equal(v.values.size, 0);
+  }
+});
+
+test('expansion and collapse maintain the same top offset across height changes', () => {
+  const v = new Island(), s = load([v]);
+  for (const height of [140, 180, 60, 140, 60]) {
+    s.frame(v, [0, 0, 374, height]);
+    assert.equal(v.point[1] - height / 2, 40);
+    s.layout(v);
+    s.tick();
+    assert.equal(v.point[1] - height / 2, 40);
+  }
+  s.toggle(false);
+  assert.equal(v.point[1], 30);
 });

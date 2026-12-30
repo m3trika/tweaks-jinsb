@@ -18,6 +18,29 @@ function report(error) {
   log("Round Icons skipped an unsupported view: " + String(error));
 }
 
+function folderOwner(image) {
+  if (!iconClass || !image) return null;
+  for (let parent = image.superview(); parent; parent = parent.superview()) {
+    if (parent.isKindOfClass_(iconClass)) return parent;
+  }
+  return null;
+}
+
+// A folder image can be nested below a wrapper or have a separate background.
+// The regular icon image getter may return a different image in that hierarchy.
+function queueFolder(image, background) {
+  if (!enabled || !folders || !roundness) return;
+  try {
+    const owner = folderOwner(image);
+    if (owner) enqueue(owner, image, background);
+  } catch (error) { report(error); }
+}
+
+function isFolder(view, icon) {
+  return (folderClass && icon && icon.isKindOfClass_(folderClass))
+    || (view.respondsToSelector_("isFolderIcon") && view.isFolderIcon());
+}
+
 function eligible(view) {
   if (!view.window()) return false;
   const location = String(view.location());
@@ -26,9 +49,7 @@ function eligible(view) {
   if (!(location.startsWith("SBIconLocationRoot") || (dock && inDock) || (folders && insideFolder))) return false;
   const icon = view.icon();
   if (!icon || (widgetClass && icon.isKindOfClass_(widgetClass))) return false;
-  if (folders) return true;
-  return !(folderClass && icon.isKindOfClass_(folderClass))
-    && !(view.respondsToSelector_("isFolderIcon") && view.isFolderIcon());
+  return folders || !isFolder(view, icon);
 }
 
 function artwork(view) {
@@ -109,21 +130,89 @@ function updateShadows(entry) {
   for (const target of targets) suppress(target.layer, target.property);
 }
 
+// Do not replace SpringBoard's own mask on folder artwork. An additional
+// rounded clip works with it and also covers a separately drawn background.
+function clearClip(clip) {
+  const { target, original, radius, clipped } = clip;
+  const layer = target.layer();
+  if (layer.cornerRadius() === radius) layer.setCornerRadius_(original);
+  if (!clipped && target.clipsToBounds()) target.setClipsToBounds_(false);
+}
+
+function clipFolder(entry, targets) {
+  for (const clip of entry.clips) {
+    if (!targets.some(t => t.isEqual_(clip.target))) clearClip(clip);
+  }
+  entry.clips = entry.clips.filter(c => targets.some(t => t.isEqual_(c.target)));
+  for (const target of targets) {
+    const [, , width, height] = target.bounds();
+    if (!(width > 0 && height > 0) || Math.abs(width - height) > 1) continue;
+    const layer = target.layer();
+    let clip = entry.clips.find(c => target.isEqual_(c.target));
+    const current = layer.cornerRadius();
+    if (!clip) {
+      clip = { target, original: current, clipped: target.clipsToBounds() };
+      entry.clips.push(clip);
+      if (!clip.clipped) whenGone(target, "setClipsToBounds:", 0);
+    } else if (current !== clip.radius) {
+      clip.original = current;
+    }
+    const max = Math.min(width, height) / 2;
+    const base = Math.min(max, clip.original);
+    clip.radius = base + (max - base) * roundness;
+    if (current !== clip.radius) layer.setCornerRadius_(clip.radius);
+    if (!target.clipsToBounds()) target.setClipsToBounds_(true);
+  }
+}
+
 function restore(key) {
   const entry = active.get(key);
   if (!entry) return;
   restoreShadows(entry);
+  if (entry.clips) {
+    for (const clip of entry.clips) clearClip(clip);
+    active.delete(key);
+    return;
+  }
   const current = entry.image.maskView();
   if (current && current.isEqual_(entry.mask)) entry.image.setMaskView_(null);
   active.delete(key);
 }
 
-function update(view) {
+function update(view, preview, background) {
   const key = view.hash();
-  const image = enabled && roundness > 0 && eligible(view) ? artwork(view) : null;
   const entry = active.get(key);
+  if (!enabled || !roundness || !eligible(view)) return restore(key);
+  if (!preview && entry && entry.preview) preview = entry.preview;
+  if (preview && !view.isEqual_(folderOwner(preview))) preview = null;
+  const image = preview || artwork(view);
   if (entry && (!image || !entry.image.isEqual_(image))) restore(key);
   if (!image) return;
+  // Some versions expose a generic image with a native mask for the folder.
+  const current = active.get(key);
+  const ownMask = current && current.mask && current.mask.isEqual_(image.maskView());
+  const clip = (folderImageClass && image.isKindOfClass_(folderImageClass))
+    || (!ownMask && (image.maskView() || image.layer().mask() || image.respondsToSelector_("backgroundView"))
+        && isFolder(view, view.icon()));
+  if (current && Boolean(current.clips) !== Boolean(clip)) restore(key);
+  if (clip) {
+    if (!folders) return restore(key);
+    let group = active.get(key);
+    if (!group) {
+      group = { view, image, preview, clips: [], shadows: [] };
+      active.set(key, group);
+    }
+    if (preview) group.preview = preview;
+    if (background === undefined) {
+      background = image.respondsToSelector_("backgroundView") ? image.backgroundView() : group.background;
+    }
+    group.background = background;
+    const targets = [image];
+    if (background && !background.isEqual_(image) && !background.isEqual_(view)) targets.push(background);
+    clipFolder(group, targets);
+    updateShadows(group);
+    return;
+  }
   const [x, y, width, height] = image.bounds();
   if (!(width > 0 && height > 0) || Math.abs(width - height) > 1) {
     restore(key);
@@ -157,17 +246,21 @@ function update(view) {
 }
 
 // Wait until the icon has its final bounds and combine duplicate updates.
-function enqueue(view) {
+function enqueue(view, preview, background) {
   if (!enabled || roundness === 0) return;
-  pending.set(view.hash(), view);
+  const key = view.hash();
+  const prior = pending.get(key);
+  if (!prior || (preview && (background !== undefined || !preview.isEqual_(prior.preview)))) {
+    pending.set(key, { view, preview, background });
+  }
   if (scheduled) return;
   scheduled = true;
   after(0.1, () => {
     scheduled = false;
     const batch = Array.from(pending.values());
     pending.clear();
-    for (const icon of batch) {
-      try { update(icon); } catch (error) { report(error); }
+    for (const { view, preview, background } of batch) {
+      try { update(view, preview, background); } catch (error) { report(error); }
     }
   });
 }
@@ -204,6 +297,9 @@ function refresh() {
   if (active.size && oldRadius && dock === oldDock && folders === oldFolders) return;
   // A single views() result is capped. Include the children of each icon list.
   for (const view of views("SBIconView")) enqueue(view);
+  if (folders && folderImageClass) {
+    for (const preview of views("SBFolderIconImageView")) queueFolder(preview);
+  }
   if (iconClass) {
     for (const list of views("SBIconListView")) {
       for (const child of list.subviews()) {
@@ -218,6 +314,16 @@ hook("SBIconView", "_updateIconImageViewAnimated:", (view, orig, animated) => {
   orig(animated);
   enqueue(view);
 });
+if (folderImageClass) {
+  hook("SBFolderIconImageView", "setBackgroundView:", (image, orig, background) => {
+    orig(background);
+    queueFolder(image, background);
+  });
+  hook("SBFolderIconImageView", "layoutSubviews", (image, orig) => {
+    orig();
+    queueFolder(image);
+  });
+}
 onSwitch(on => { enabled = on; refresh(); });
 onPrefs(refresh);
 refresh();

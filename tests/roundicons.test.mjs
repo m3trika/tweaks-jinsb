@@ -41,7 +41,10 @@ class View {
   bounds() { return [0, 0, 60, 60]; }
   setFrame_(frame) { this.frame = frame; }
   setCornerRadius_(radius) { this.radius = radius; }
-  setClipsToBounds_() {}
+  cornerRadius() { return this.radius ?? 0; }
+  clipsToBounds() { return this.clip ?? false; }
+  setClipsToBounds_(clip) { this.clip = clip; }
+  superview() { return this.parent || null; }
   setBackgroundColor_() {}
   setUserInteractionEnabled_() {}
 }
@@ -61,7 +64,7 @@ class Icon extends View {
   subviews() { return [this.image]; }
 }
 
-function load(icons) {
+function load(icons, previews = []) {
   const timers = [], hooks = {}, prefs = Object.fromEntries(pkg.prefs.map(p => [p.key, p.default]));
   const state = { hooks, prefs, flush() { while (timers.length) timers.shift()(); } };
   runInNewContext(pkg.script, {
@@ -75,7 +78,8 @@ function load(icons) {
         setDuration_(seconds) { this.duration = seconds; }
       }) }
     }[name] || name),
-    views: name => name === 'SBIconView' ? icons.slice(0, 64) : [{ subviews: () => icons }],
+    views: name => name === 'SBIconView' ? icons.slice(0, 64)
+      : name === 'SBFolderIconImageView' ? previews : [{ subviews: () => icons }],
     pref: key => prefs[key],
     onPrefs: fn => { state.change = fn; },
     onSwitch: fn => { state.toggle = fn; },
@@ -88,7 +92,7 @@ function load(icons) {
     },
     hook: (cls, method, handler) => { hooks[method] = handler; },
     whenGone: (target, method, value) => {
-      assert.equal(method, 'setMaskView:');
+      assert.ok(['setMaskView:', 'setClipsToBounds:'].includes(method));
       assert.equal(value, 0);
     },
     log: error => assert.fail(error)
@@ -219,7 +223,8 @@ test('uses folder artwork without masking badges or miniatures, including after 
   const s = load([folder]);
   s.prefs.hideShadow = true;
   s.change(); s.flush();
-  assert.equal(preview.maskView().radius, 30);
+  assert.equal(preview.cornerRadius(), 30);
+  assert.ok(preview.clipsToBounds());
   assert.ok(preview.animations.has(shadowKey));
   for (const v of [badge, miniature, host, folder]) assert.ok(!v.maskView());
   const attach = (view, attached) => {
@@ -228,15 +233,16 @@ test('uses folder artwork without masking badges or miniatures, including after 
   };
   attach(folder, false);
   attach(inside, true);
-  assert.ok(!preview.maskView() && !preview.animations.size);
+  assert.ok(!preview.clipsToBounds() && !preview.animations.size);
   assert.equal(inside.image.maskView().radius, 30);
   attach(inside, false);
   attach(folder, true);
   assert.ok(!inside.image.maskView());
-  assert.equal(preview.maskView().radius, 30);
+  assert.equal(preview.cornerRadius(), 30);
+  assert.ok(preview.clipsToBounds());
   s.prefs.folders = false;
   s.change(); s.flush();
-  assert.ok(!preview.maskView() && !preview.animations.size);
+  assert.ok(!preview.clipsToBounds() && !preview.animations.size);
 });
 
 test('roundness, dock switch, and zero restore', () => {
@@ -284,4 +290,90 @@ test('handles replacement, reuse, fallback lookup, and a pending disable', () =>
   app.detached = false;
   move(); s.toggle(false); s.flush();
   assert.ok(!app.image.maskView());
+});
+
+test('nested previews take priority over a generic image and preserve native masks', () => {
+  const folder = new Icon('Root', 'SBFolderIcon'), wrapper = new View();
+  const preview = new View('SBFolderIconImageView'), background = new View(), mask = new View();
+  preview.parent = wrapper;
+  wrapper.parent = folder;
+  preview.setMaskView_(mask);
+  preview.setCornerRadius_(12);
+  background.foreignLayer = mask;
+  background.setClipsToBounds_(true);
+  background.setCornerRadius_(10);
+  preview.backgroundView = () => background;
+  const s = load([folder], [preview]);
+  assert.ok(!folder.maskView() && !folder.image.maskView());
+  for (const v of [preview, background]) {
+    assert.equal(v.cornerRadius(), 30);
+    assert.ok(v.clipsToBounds());
+  }
+  assert.equal(preview.maskView(), mask);
+  assert.equal(background.mask(), mask);
+  s.prefs.roundness = 50;
+  s.change(); s.flush();
+  assert.equal(preview.cornerRadius(), 21);
+  assert.equal(background.cornerRadius(), 20);
+  s.prefs.folders = false;
+  s.change(); s.flush();
+  assert.equal(preview.cornerRadius(), 12);
+  assert.equal(background.cornerRadius(), 10);
+  assert.ok(!preview.clipsToBounds() && background.clipsToBounds());
+  assert.equal(preview.maskView(), mask);
+  assert.equal(background.mask(), mask);
+});
+
+test('updates a rebuilt folder background and recovers when layout resets clipping', () => {
+  const dock = new Icon('Dock', 'SBFolderIcon');
+  const preview = new View('SBFolderIconImageView'), first = new View(), second = new View();
+  preview.parent = dock;
+  const s = load([dock]);
+  const replace = bg => {
+    s.hooks['setBackgroundView:'](preview, v => assert.equal(v, bg), bg);
+    s.hooks.layoutSubviews(preview, () => {});
+    s.flush();
+  };
+  replace(first);
+  assert.equal(first.cornerRadius(), 30);
+  assert.ok(!dock.image.maskView());
+  replace(second);
+  assert.equal(first.cornerRadius(), 0);
+  assert.ok(!first.clipsToBounds());
+  assert.equal(second.cornerRadius(), 30);
+  s.hooks.layoutSubviews(preview, () => {
+    second.setCornerRadius_(9);
+    preview.setClipsToBounds_(false);
+  });
+  s.flush();
+  assert.equal(second.cornerRadius(), 30);
+  assert.ok(preview.clipsToBounds());
+  s.prefs.dock = false;
+  s.change(); s.flush();
+  assert.equal(second.cornerRadius(), 9);
+  assert.ok(!preview.clipsToBounds() && !second.clipsToBounds());
+});
+
+test('folder discovery skips unattached and App Library previews', () => {
+  const library = new Icon('AppLibrary', 'SBFolderIcon');
+  const preview = new View('SBFolderIconImageView'), detached = new View('SBFolderIconImageView');
+  preview.parent = library;
+  load([], [preview, detached]);
+  assert.ok(!preview.clipsToBounds() && !detached.clipsToBounds());
+});
+
+test('generic folder images with pre-existing masks also receive a reversible clip', () => {
+  const folder = new Icon('Root', 'SBFolderIcon');
+  const native = new View();
+  folder.image.setMaskView_(native);
+  const s = load([folder]);
+  assert.equal(folder.image.cornerRadius(), 30);
+  assert.ok(folder.image.clipsToBounds());
+  assert.equal(folder.image.maskView(), native);
+  folder.item = new View('SBApplicationIcon');
+  s.hooks.didMoveToWindow(folder, () => {});
+  s.flush();
+  assert.ok(!folder.image.clipsToBounds());
+  assert.equal(folder.image.cornerRadius(), 0);
+  assert.equal(folder.image.maskView(), native);
 });
