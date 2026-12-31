@@ -1,19 +1,14 @@
 {
   "id": "com.m3trika.roundicons",
   "name": "Round Icons",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "author": "m3trika",
-  "description": "Round app icons and folders on the Home Screen, inside folders and in the Dock. Reduce shiny edges and hide shadows independently.",
+  "description": "Round app icons and folders on the Home Screen, inside folders and in the Dock.",
   "section": "Home Screen",
   "prefs": [
     { "key": "roundness", "title": "Roundness (%)", "kind": "slider", "default": 100, "min": 0, "max": 100, "step": 5 },
     { "key": "dock", "title": "Include Dock", "kind": "switch", "default": true },
     { "key": "folders", "title": "Include Folders", "kind": "switch", "default": true },
-    { "key": "reduceRim", "title": "Reduce glass rim", "kind": "switch", "default": false },
-    { "key": "edgeTrim", "title": "Edge trim (pt)", "kind": "slider", "default": 1, "min": 0, "max": 3, "step": 0.5 },
-    { "kind": "note", "title": "Reduce glass rim hides recognized shine effects. Edge trim crops the outer edge of app icons while this is on. Set it to 0 to keep their full size." },
-    { "key": "hideShadow", "title": "Hide icon shadows", "kind": "switch", "default": false },
-    { "title": "100% makes a circle. 0% restores the original shape. Include Folders applies to folder previews and the apps inside. Widgets keep their normal shape.", "kind": "note" },
-    { "key": "diagnostics", "title": "Diagnostic logging", "kind": "switch", "default": false }
+    { "title": "100% makes a circle. 0% restores the original shape. Include Folders applies to folder previews and the apps inside. Widgets keep their normal shape.", "kind": "note" }
   ]
 }

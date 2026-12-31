@@ -54,11 +54,11 @@ class Island {
 }
 
 function load(views, options = {}) {
-  const state = { diagnostics: !!options.diagnostics, offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
+  const state = { offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
   runInNewContext(pkg.script, {
     device: { model: 'iPhone13,1', ...options.device },
     cls: name => options.missing || (name !== target && !options.companions) ? null : name,
-    pref: key => { if (key === 'diagnostics') return state.diagnostics; assert.equal(key, 'offsetY'); return state.offset; },
+    pref: key => { assert.equal(key, 'offsetY'); return state.offset; },
     views: name => { state.scans++; return views.filter(v => v.type === name); },
     hook: (name, method, handler) => {
       if (name !== target) {
@@ -347,23 +347,13 @@ test('nested center and frame callbacks only apply a correction after the final 
   assert.deepEqual(s.logs, []);
 });
 
-test('diagnostic logs are opt-in, bounded and omit view content', () => {
-  const parent = new Island('SBFTouchPassThroughView');
-  const main = new Island(target, parent);
-  main.text = 'SECRET MESSAGE';
+test('only the position setting remains and repeated layouts stay quiet', () => {
+  assert.deepEqual(pkg.prefs.filter(p => p.key).map(p => p.key), ['offsetY']);
+  const main = new Island(target, new Island('SBFTouchPassThroughView'));
   const s = load([main]);
-  assert.equal(s.logs.length, 0);
-  s.diagnostics = true;
   s.adjust(40);
-  for (let i=0; i<100; i++) { s.tick(); s.layout(main); }
-  assert.ok(s.logs.some(l => l.includes('parents') && l.includes('SBFTouchPassThroughView')));
-  assert.ok(s.logs.some(l => l.includes('setFrame:')));
-  assert.ok(s.logs.every(l => l.startsWith('[IO]') && !l.includes('SECRET')));
-  assert.ok(s.logs.length < 10);
-  const count = s.logs.length;
-  s.diagnostics = false; s.adjust(25);
-  s.tick();
-  assert.equal(s.logs.length, count);
+  for (let i = 0; i < 100; i++) { s.tick(); s.layout(main); }
+  assert.deepEqual(s.logs, []);
 });
 
 test('logged 68 pt layout moves one outer Island host and clears stale inner shifts', () => {
@@ -392,7 +382,7 @@ test('logged 68 pt layout moves one outer Island host and clears stale inner shi
     part.values.set('m3trikaIslandCenterV2',[top,top+68]);
     part.point[1] += 68;
   }
-  const s = load(parts, {offset:68,companions:true,diagnostics:true});
+  const s = load(parts, {offset:68,companions:true});
   assert.equal(host.point[1],458);
   assert.equal(inner.point[1],390);
   assert.deepEqual(parts.map(p => p.point[1]), [30,30,0,30,30]);
@@ -402,7 +392,7 @@ test('logged 68 pt layout moves one outer Island host and clears stale inner shi
   }
   assert.equal(host.writes,1);
   assert.equal(win.writes + main.writes + middle.writes,0);
-  assert.ok(s.logs.some(x => x.includes('parts=5') && x.includes('hosts=1')));
+  assert.deepEqual(s.logs, []);
   win.orientation = 3; s.tick();
   assert.equal(host.point[1],390);
   win.orientation = 1; s.tick();

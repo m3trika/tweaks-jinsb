@@ -19,61 +19,12 @@
   const roots = new Map();
   const members = new Map();
   let resolving = false, geometryDepth = 0;
-  let diagnostics = false, started = 0, lines = 0;
-  const seen = new Map(), callbacks = [];
-
-  function trace(event, detail) {
-    if (!diagnostics || lines >= 60) return;
-    const ms = Date.now() - started;
-    const previous = seen.get(event);
-    if (previous && (previous.detail === detail || ms - previous.ms < 150)) return;
-    seen.set(event, { ms, detail });
-    lines++;
-    log("[IO] +" + ms + "ms " + event + " " + detail);
-  }
-
-  function observe(type, method, handler) {
-    const ok = hook(type, method, handler);
-    callbacks.push(type + "." + method + (ok ? "=yes" : "=no"));
-    return ok;
-  }
 
   function typeOfView(view) {
     const type = String(view.class());
     return /^(?:_?SB|_?UI|MT|CA)[A-Za-z0-9_]{0,80}$/.test(type) ? type : "other";
   }
 
-  function describe(view) {
-    const [, , w, h] = view.bounds();
-    const [x, y] = view.center();
-    return typeOfView(view) + "@" + Math.round(x) + "," + Math.round(y)
-      + "/" + Math.round(w) + "x" + Math.round(h) + (view.clipsToBounds() ? " clip" : "");
-  }
-
-  let lastInspection = -Infinity;
-  function logLayout() {
-    if (!diagnostics || lines >= 60 || Date.now() - lastInspection < 500) return;
-    lastInspection = Date.now();
-    try {
-      const summary = Array.from(roots.values()).slice(0, 5).map(describe);
-      trace("layout", "offset=" + offset + " parts=" + parts.size + " hosts=" + roots.size + " roots=" + summary.join(" "));
-      const main = Array.from(parts.values()).find(v => v.isKindOfClass_(container));
-      if (!main) return;
-      const chain = [];
-      for (let v = main; v && chain.length < 5; v = v.superview()) {
-        chain.push(describe(v));
-        if (/Window/.test(typeOfView(v))) break;
-      }
-      trace("parents", chain.join(" > "));
-      const parent = main.superview();
-      if (parent) trace("siblings", parent.subviews().slice(0, 8).map(describe).join(" "));
-      if (!seen.has("layers") && main.layer().respondsToSelector_("sublayers")) {
-        const layers = main.layer().sublayers() || [];
-        trace("layers", layers.slice(0, 8).map(l => typeOfView(l) + "/" +
-          l.bounds().slice(2).map(Math.round).join("x")).join(" "));
-      }
-    } catch (error) { trace("layout", "geometry unavailable"); }
-  }
   const marker = "m3trikaIslandCenterV2";
   const oldMarker = "m3trikaIslandOffsetV1";
   const updating = new Set();
@@ -83,7 +34,6 @@
     if (warned) return;
     warned = true;
     log("Island Offset skipped an unsupported layout.");
-    trace("error", "layout callback failed");
   }
 
   function portrait(win) {
@@ -128,10 +78,7 @@
       if (sibling.isEqual_(root) || sibling.isEqual_(main)) continue;
       if (stationaryPill(sibling, win)) {
         if (pair(sibling.layer().valueForKey_(marker))) roots.set(sibling.hash(), sibling);
-        if (next) {
-          next.set(sibling.hash(), sibling);
-          trace("backdrop", typeOfView(sibling) + " follows content");
-        }
+        if (next) next.set(sibling.hash(), sibling);
       }
     }
   }
@@ -292,7 +239,6 @@
         roots.set(key, root);
         place(root, offset);
       }
-      logLayout();
     } catch (error) { report(error); }
     finally { resolving = false; }
   }
@@ -319,16 +265,6 @@
   }
 
   function refresh(scan) {
-    const debug = enabled && Boolean(pref("diagnostics"));
-    if (debug && !diagnostics) {
-      started = Date.now();
-      lastInspection = -Infinity;
-      lines = 0;
-      seen.clear();
-      diagnostics = true;
-      trace("0.5.0", callbacks.join(" "));
-    }
-    diagnostics = debug;
     const oldOffset = offset;
     const requested = Number(pref("offsetY"));
     offset = Number.isFinite(requested) ? Math.min(96, Math.max(0, Math.round(requested))) : 0;
@@ -349,28 +285,23 @@
     } else if (roots.has(root.hash())) {
       const win = view.window();
       if (!win || !portrait(win)) reconcile();
-      else {
-        place(root, offset);
-        if (diagnostics && lines < 60 && Date.now() - started - (seen.get("resize")?.ms ?? -Infinity) >= 150) {
-          try { trace("resize", describe(view)); } catch (error) { trace("resize", "geometry unavailable"); }
-        }
-      }
+      else place(root, offset);
     }
   }
 
   let observing = true;
   for (const type of [name, ...companions]) {
-    const ok = observe(type, "didMoveToWindow", (view, orig) => {
+    const ok = hook(type, "didMoveToWindow", (view, orig) => {
       orig();
       if (!enabled) return;
       remember(view);
       reconcile();
     });
     if (!ok) observing = false;
-    observe(type, "layoutSubviews", (view, orig) => { orig(); laidOut(view); });
+    hook(type, "layoutSubviews", (view, orig) => { orig(); laidOut(view); });
   }
   for (const selector of ["setFrame:", "setCenter:"]) {
-    observe(name, selector, (view, orig, value) => {
+    hook(name, selector, (view, orig, value) => {
       // setFrame can trigger setCenter and layout while bounds are only
       // partially updated. Correct the completed geometry exactly once.
       geometryDepth++;
