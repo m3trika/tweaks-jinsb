@@ -54,11 +54,11 @@ class Island {
 }
 
 function load(views, options = {}) {
-  const state = { offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
+  const state = { diagnostics: !!options.diagnostics, offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
   runInNewContext(pkg.script, {
     device: { model: 'iPhone13,1', ...options.device },
     cls: name => options.missing || (name !== target && !options.companions) ? null : name,
-    pref: key => { assert.equal(key, 'offsetY'); return state.offset; },
+    pref: key => { if (key === 'diagnostics') return state.diagnostics; assert.equal(key, 'offsetY'); return state.offset; },
     views: name => { state.scans++; return views.filter(v => v.type === name); },
     hook: (name, method, handler) => {
       if (name !== target) {
@@ -72,6 +72,7 @@ function load(views, options = {}) {
       }, point);
       else if (method === 'setFrame:') state.frame = (v, frame) => handler(v, f => {
         assert.equal(f, frame);
+        if (options.nested) state.center(v, [v.point[0], f[1] + f[3]/2]);
         v.size = [0, 0, f[2], f[3]];
         v.point = [f[0] + f[2]/2, f[1] + f[3]/2];
       }, frame);
@@ -289,4 +290,78 @@ test('migrates the old inner offset and transfers it to a clipping parent on rep
   s.toggle(false);
   assert.equal(main.point[1], 30);
   assert.deepEqual(s.logs, []);
+});
+
+function pill(parent, interactive = false) {
+  const bg = new Island('UIView', parent);
+  bg.point = [187.5, 28];
+  bg.size = [0, 0, 100, 36];
+  bg.cornerRadius = () => 18;
+  bg.respondsToSelector_ = key => key === 'convertRect:toView:';
+  bg.isUserInteractionEnabled = () => interactive;
+  bg.isAccessibilityElement = () => false;
+  bg.convertRect_toView_ = () => [bg.point[0] - 50, bg.point[1] - 18 + parent.point[1] - 30, 100, 36];
+  return bg;
+}
+
+test('stationary decorative pill follows the controls while other siblings stay untouched', () => {
+  const parent = new Island('SBFTouchPassThroughView');
+  const main = new Island(target, parent), bg = pill(parent), button = pill(parent, true);
+  const indicator = new Island('UIStatusBar', parent), other = pill(parent);
+  other.point[0] = 50;
+  const s = load([main]);
+  assert.equal(bg.point[1], 68);
+  assert.equal(main.point[1], 70);
+  for (let i=0; i<10; i++) s.tick();
+  assert.equal(bg.writes, 1);
+  assert.equal(parent.writes + button.writes + indicator.writes + other.writes, 0);
+  s.adjust(66);
+  assert.equal(bg.point[1], 94);
+  s.toggle(false);
+  assert.equal(bg.point[1], 28);
+  assert.equal(main.point[1], 30);
+  assert.deepEqual(s.logs, []);
+});
+
+test('a shared decorative parent remains stable across repeat scans and restarts', () => {
+  const parent = new Island('SBFTouchPassThroughView');
+  const main = new Island(target, parent), bg = pill(parent);
+  const s = load([main]);
+  for (let i=0; i<8; i++) s.tick();
+  assert.equal(parent.writes, 1);
+  assert.equal(main.writes + bg.writes, 0);
+  assert.equal(bg.convertRect_toView_()[1], 50);
+  load([main], {offset: 0});
+  assert.equal(parent.point[1], 30);
+  assert.equal(bg.convertRect_toView_()[1], 10);
+});
+
+test('nested center and frame callbacks only apply a correction after the final bounds', () => {
+  const main = new Island(), s = load([main], {nested: true});
+  for (const height of [72, 140, 180, 90, 60]) {
+    const count = main.writes;
+    s.frame(main, [0, 0, 374, height]);
+    assert.equal(main.point[1], height/2 + 40);
+    assert.equal(main.writes, count + 1);
+  }
+  assert.deepEqual(s.logs, []);
+});
+
+test('diagnostic logs are opt-in, bounded and omit view content', () => {
+  const parent = new Island('SBFTouchPassThroughView');
+  const main = new Island(target, parent);
+  main.text = 'SECRET MESSAGE';
+  const s = load([main]);
+  assert.equal(s.logs.length, 0);
+  s.diagnostics = true;
+  s.adjust(40);
+  for (let i=0; i<100; i++) { s.tick(); s.layout(main); }
+  assert.ok(s.logs.some(l => l.includes('parents') && l.includes('SBFTouchPassThroughView')));
+  assert.ok(s.logs.some(l => l.includes('setFrame:')));
+  assert.ok(s.logs.every(l => l.startsWith('[IO]') && !l.includes('SECRET')));
+  assert.ok(s.logs.length < 10);
+  const count = s.logs.length;
+  s.diagnostics = false; s.adjust(25);
+  s.tick();
+  assert.equal(s.logs.length, count);
 });

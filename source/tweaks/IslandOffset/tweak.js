@@ -18,7 +18,62 @@
   const parts = new Map();
   const roots = new Map();
   const members = new Map();
-  let resolving = false;
+  let resolving = false, geometryDepth = 0;
+  let diagnostics = false, started = 0, lines = 0;
+  const seen = new Map(), callbacks = [];
+
+  function trace(event, detail) {
+    if (!diagnostics || lines >= 60) return;
+    const ms = Date.now() - started;
+    const previous = seen.get(event);
+    if (previous && (previous.detail === detail || ms - previous.ms < 150)) return;
+    seen.set(event, { ms, detail });
+    lines++;
+    log("[IO] +" + ms + "ms " + event + " " + detail);
+  }
+
+  function observe(type, method, handler) {
+    const ok = hook(type, method, handler);
+    callbacks.push(type + "." + method + (ok ? "=yes" : "=no"));
+    return ok;
+  }
+
+  function typeOfView(view) {
+    const type = String(view.class());
+    return /^(?:_?SB|_?UI|MT|CA)[A-Za-z0-9_]{0,80}$/.test(type) ? type : "other";
+  }
+
+  function describe(view) {
+    const [, , w, h] = view.bounds();
+    const [x, y] = view.center();
+    return typeOfView(view) + "@" + Math.round(x) + "," + Math.round(y)
+      + "/" + Math.round(w) + "x" + Math.round(h) + (view.clipsToBounds() ? " clip" : "");
+  }
+
+  let lastInspection = -Infinity;
+  function logLayout() {
+    if (!diagnostics || lines >= 60 || Date.now() - lastInspection < 500) return;
+    lastInspection = Date.now();
+    try {
+      const summary = Array.from(roots.values()).slice(0, 5).map(describe);
+      trace("layout", "offset=" + offset + " parts=" + parts.size + " roots=" + summary.join(" "));
+      const main = Array.from(parts.values()).find(v => v.isKindOfClass_(container));
+      if (!main) return;
+      const chain = [];
+      for (let v = main; v && chain.length < 5; v = v.superview()) {
+        chain.push(describe(v));
+        if (/Window/.test(typeOfView(v))) break;
+      }
+      trace("parents", chain.join(" > "));
+      const parent = main.superview();
+      if (parent) trace("siblings", parent.subviews().slice(0, 8).map(describe).join(" "));
+      if (!seen.has("layers") && main.layer().respondsToSelector_("sublayers")) {
+        const layers = main.layer().sublayers() || [];
+        trace("layers", layers.slice(0, 8).map(l => typeOfView(l) + "/" +
+          l.bounds().slice(2).map(Math.round).join("x")).join(" "));
+      }
+    } catch (error) { trace("layout", "geometry unavailable"); }
+  }
   const marker = "m3trikaIslandCenterV2";
   const oldMarker = "m3trikaIslandOffsetV1";
   const updating = new Set();
@@ -27,7 +82,8 @@
   function report(error) {
     if (warned) return;
     warned = true;
-    log("Island Offset skipped an unsupported layout: " + String(error));
+    log("Island Offset skipped an unsupported layout.");
+    trace("error", "layout callback failed");
   }
 
   function portrait(win) {
@@ -36,6 +92,48 @@
     if (orientation) return orientation === 1;
     const [, , width, height] = win.bounds();
     return width > 0 && height > width;
+  }
+
+  // Some layouts leave a small, unlabelled decorative pill alongside the
+  // content. Only accept inert views in the Island's own view hierarchy.
+  // Never hide anything or move a control, privacy indicator or whole window.
+  function stationaryPill(view, win) {
+    const type = typeOfView(view);
+    if (!["UIView", "MTMaterialView", "_SBGainMapView"].includes(type)) return false;
+    if (!view.respondsToSelector_("convertRect:toView:") || view.isUserInteractionEnabled()
+        || view.subviews().length || view.isAccessibilityElement()) return false;
+    const [x, y, w, h] = view.convertRect_toView_(view.bounds(), win);
+    const screenWidth = win.bounds()[2];
+    if (![x, y, w, h, screenWidth].every(Number.isFinite) || screenWidth < 250
+        || h < 20 || h > 50 || w < 60 || w > screenWidth * 0.4 || w/h < 1.8 || w/h > 4.5
+        || Math.abs(x + w/2 - screenWidth/2) > 5) return false;
+    if (type === "UIView" && view.layer().cornerRadius() < h * 0.4) return false;
+    // A previous pass might have moved either this view or an ancestor.
+    // Always classify the original position, so successive scans agree.
+    if (y >= -2 && y <= 20) return true;
+    for (let node = view; node && !node.isEqual_(win); node = node.superview()) {
+      const last = node.layer().valueForKey_(marker);
+      if (pair(last)) {
+        const top = y - (last[1] - last[0]);
+        return top >= -2 && top <= 20;
+      }
+    }
+    return false;
+  }
+
+  function includeBackdrop(main, win, root, next) {
+    const parent = root.superview();
+    if (!parent || parent.isEqual_(win) || !/^(?:SBFTouchPassThroughView|_?SBSystemAperture.*View)$/.test(typeOfView(parent))) return;
+    for (const sibling of parent.subviews()) {
+      if (sibling.isEqual_(root) || sibling.isEqual_(main)) continue;
+      if (stationaryPill(sibling, win)) {
+        if (pair(sibling.layer().valueForKey_(marker))) roots.set(sibling.hash(), sibling);
+        if (next) {
+          next.set(sibling.hash(), sibling);
+          trace("backdrop", typeOfView(sibling) + " follows content");
+        }
+      }
+    }
   }
 
   // Prefer one shared coordinate space for background, clip and controls.
@@ -56,7 +154,7 @@
         && children.some(v => v.isKindOfClass_(container));
       if (!children.length || !children.every(v => v.isEqual_(root)
           || /^_?SBSystemAperture.*View$/.test(String(v.class()))
-          || (islandHost && String(v.class()) === "MTMaterialView"))) break;
+          || (islandHost && (String(v.class()) === "MTMaterialView" || stationaryPill(v, win))))) break;
       // Do not climb a chain of generic full-screen wrappers.
       if (type === "UIView" && children.length === 1 && !parent.clipsToBounds()) break;
       root = parent;
@@ -130,6 +228,7 @@
         const portraitMode = portrait(win);
         if (primary && portraitMode) content = true;
         const root = rootFor(part, win);
+        if (primary) includeBackdrop(part, win, root, enabled && offset && portraitMode ? next : null);
         if (portraitMode) attached.push({ part, root });
         // Collect previous-version markers even when the slider starts at zero.
         if (!roots.has(root.hash())) roots.set(root.hash(), root);
@@ -156,6 +255,7 @@
         roots.set(key, root);
         place(root, offset);
       }
+      logLayout();
     } catch (error) { report(error); }
     finally { resolving = false; }
   }
@@ -182,6 +282,16 @@
   }
 
   function refresh(scan) {
+    const debug = enabled && Boolean(pref("diagnostics"));
+    if (debug && !diagnostics) {
+      started = Date.now();
+      lastInspection = -Infinity;
+      lines = 0;
+      seen.clear();
+      diagnostics = true;
+      trace("0.4.0", callbacks.join(" "));
+    }
+    diagnostics = debug;
     const oldOffset = offset;
     const requested = Number(pref("offsetY"));
     offset = Number.isFinite(requested) ? Math.min(96, Math.max(0, Math.round(requested))) : 0;
@@ -193,7 +303,7 @@
   // Let native layout finish before applying a single shift to the outer host.
   // Geometry changes inside that host must not introduce another translation.
   function laidOut(view) {
-    if (!enabled || !offset || resolving || updating.size) return;
+    if (!enabled || !offset || resolving || updating.size || geometryDepth) return;
     const key = view.hash();
     const root = members.get(key);
     if (!root) {
@@ -202,25 +312,34 @@
     } else if (roots.has(root.hash())) {
       const win = view.window();
       if (!win || !portrait(win)) reconcile();
-      else place(root, offset);
+      else {
+        place(root, offset);
+        if (diagnostics && lines < 60 && Date.now() - started - (seen.get("resize")?.ms ?? -Infinity) >= 150) {
+          try { trace("resize", describe(view)); } catch (error) { trace("resize", "geometry unavailable"); }
+        }
+      }
     }
   }
 
   let observing = true;
   for (const type of [name, ...companions]) {
-    const ok = hook(type, "didMoveToWindow", (view, orig) => {
+    const ok = observe(type, "didMoveToWindow", (view, orig) => {
       orig();
       if (!enabled) return;
       remember(view);
       reconcile();
     });
     if (!ok) observing = false;
-    hook(type, "layoutSubviews", (view, orig) => { orig(); laidOut(view); });
+    observe(type, "layoutSubviews", (view, orig) => { orig(); laidOut(view); });
   }
   for (const selector of ["setFrame:", "setCenter:"]) {
-    hook(name, selector, (view, orig, value) => {
-      orig(value);
-      if (roots.has(view.hash())) laidOut(view);
+    observe(name, selector, (view, orig, value) => {
+      // setFrame can trigger setCenter and layout while bounds are only
+      // partially updated. Correct the completed geometry exactly once.
+      geometryDepth++;
+      try { orig(value); }
+      finally { geometryDepth--; }
+      if (!geometryDepth && roots.has(view.hash())) laidOut(view);
     });
   }
   every(1, () => { if (enabled && offset) reconcile(); });

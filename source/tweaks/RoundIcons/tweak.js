@@ -13,11 +13,42 @@ const updating = new Set();
 let enabled = true, dock = true, folders = true, roundness = 1, scheduled = false;
 let hideShadow = false, reduceRim = false, trim = 0, stopRenewal = null;
 let warned = false;
+let generation = 0, diagnostics = false, started = 0, lines = 0;
+const seen = new Map(), callbacks = [];
+const repairs = new Map();
+
+function trace(event, detail) {
+  if (!diagnostics || lines >= 60) return;
+  const ms = Date.now() - started;
+  if (seen.has(event) && ms - seen.get(event) < 250) return;
+  seen.set(event, ms);
+  lines++;
+  log("[RI] +" + ms + "ms " + event + " " + detail);
+}
+
+function traceIcon(event, view) {
+  if (!diagnostics || lines >= 60 || (seen.has(event) && Date.now() - started - seen.get(event) < 250)) return;
+  try {
+    const entry = active.get(view.hash());
+    const parts = view.subviews().slice(0, 6).map(child => {
+      const type = String(child.class());
+      const name = /^(?:_?SB|_?UI)[A-Za-z0-9_]{0,80}$/.test(type) ? type : "other";
+      return name + "/" + child.bounds().slice(2).map(Math.round).join("x");
+    });
+    trace(event, "side=" + (entry?.side || 0) + " children=" + parts.join(" "));
+  } catch (error) { trace(event, "geometry unavailable"); }
+}
+
+function observe(type, method, handler) {
+  const ok = hook(type, method, handler);
+  callbacks.push(type + "." + method + (ok ? "=yes" : "=no"));
+}
 
 function report(error) {
   if (warned) return;
   warned = true;
-  log("Round Icons skipped an unsupported view: " + String(error));
+  log("Round Icons skipped an unsupported view.");
+  trace("error", "view callback failed");
 }
 
 function iconOwner(image) {
@@ -240,7 +271,7 @@ function applyIcon(view, key, preview, background) {
   if (preview && !view.isEqual_(iconOwner(preview))) preview = null;
   const image = preview || artwork(view);
   if (entry && (!image || !entry.image.isEqual_(image))) restore(key);
-  if (!image) return;
+  if (!image) { trace("skip", "no artwork"); return; }
   // Some versions expose a generic image with a native mask for the folder.
   const current = active.get(key);
   const ownMask = current && current.mask && current.mask.isEqual_(image.maskView());
@@ -267,18 +298,21 @@ function applyIcon(view, key, preview, background) {
     return;
   }
   const [x, y, width, height] = image.bounds();
-  if (!(width > 0 && height > 0) || Math.abs(width - height) > 1) {
+  if (!(width > 0 && height > 0) || Math.abs(width - height) > 1
+      || width > 128 || (current?.side && width > current.side * 1.5)) {
+    trace("skip-size", Math.round(width) + "x" + Math.round(height));
     restore(key);
     return;
   }
   let mask = image.maskView();
   const previous = active.get(key);
   if (mask && (!previous || !mask.isEqual_(previous.mask))) {
+    trace("skip-mask", "existing view mask");
     restore(key); // a different customization owns this mask
     return;
   }
   if (!mask) {
-    if (image.layer().mask()) return restore(key);
+    if (image.layer().mask()) { trace("skip-mask", "existing layer mask"); return restore(key); }
     mask = View.new();
     mask.setBackgroundColor_(solid);
     mask.setUserInteractionEnabled_(false);
@@ -300,7 +334,6 @@ function applyIcon(view, key, preview, background) {
     active.set(key, { view, image, mask, effects: [] });
   }
   const live = active.get(key);
-  live.radius = radius + inset;
   live.side = Math.min(width, height);
   updateEffects(live);
 }
@@ -315,24 +348,40 @@ function enqueue(view, preview, background) {
   }
   if (scheduled) return;
   scheduled = true;
-  after(0.1, () => {
+  const pass = generation;
+  after(0.025, () => {
+    if (pass !== generation) return;
     scheduled = false;
     const batch = Array.from(pending.values());
     pending.clear();
     for (const { view, preview, background } of batch) {
       try { update(view, preview, background); } catch (error) { report(error); }
     }
+    trace("batch", "queued=" + batch.length + " active=" + active.size);
   });
 }
 
-function refresh() {
+function refresh(force = false) {
+  const pass = ++generation;
+  repairs.clear();
+  const debug = enabled && Boolean(pref("diagnostics"));
+  if (debug && !diagnostics) {
+    started = Date.now();
+    lines = 0;
+    seen.clear();
+    diagnostics = true;
+    trace("1.5.0", callbacks.join(" "));
+  }
+  diagnostics = debug;
   pending.clear();
   scheduled = false;
   for (const key of Array.from(fades.keys())) releaseFade(key);
   const oldDock = dock, oldFolders = folders, oldRadius = roundness;
-  dock = Boolean(pref("dock"));
+  dock = Boolean(pref("dock") ?? true);
   folders = Boolean(pref("folders") ?? true);
-  roundness = enabled ? Math.min(100, Math.max(0, Number(pref("roundness")))) / 100 : 0;
+  const value = Number(pref("roundness") ?? 100);
+  roundness = enabled ? (Number.isFinite(value) ? Math.min(100, Math.max(0, value)) / 100 : 1) : 0;
+  trace("settings", "roundness=" + roundness + " active=" + active.size);
   hideShadow = roundness > 0 && Boolean(pref("hideShadow"));
   reduceRim = roundness > 0 && Boolean(pref("reduceRim"));
   const requested = Number(pref("edgeTrim") ?? 1);
@@ -358,7 +407,19 @@ function refresh() {
     return;
   }
   for (const entry of active.values()) enqueue(entry.view);
-  if (active.size && oldRadius && dock === oldDock && folders === oldFolders) return;
+  if (!force && active.size && oldRadius && dock === oldDock && folders === oldFolders) return;
+  scan();
+  // The Home Screen may still be detached at activation. Retry a bounded
+  // number of times, including once for a partially populated first page.
+  for (const delay of [0.35, 1.2, 2.5]) {
+    after(delay, () => {
+      if (pass !== generation || !enabled || !roundness) return;
+      if (delay === 0.35 || !active.size) scan();
+    });
+  }
+}
+
+function scan() {
   // A single views() result is capped. Include the children of each icon list.
   for (const view of views("SBIconView")) enqueue(view);
   if (folders && folderImageClass) {
@@ -371,11 +432,11 @@ function refresh() {
       }
     }
   }
+  trace("scan", "pending=" + pending.size + " active=" + active.size);
 }
 
 // The app transition briefly owns a different image from the Home Screen.
-// Provide its target geometry before the snapshot and repair any replaced
-// artwork synchronously when the live icon takes over.
+// Do not modify the source while iOS captures a full-size app snapshot.
 function ensureLive(view) {
   if (!enabled || !roundness) return;
   try {
@@ -384,78 +445,147 @@ function ensureLive(view) {
     const entry = active.get(key);
     if (entry?.clips) return;
     if (!entry || !entry.image.isEqual_(artwork(view)) || !entry.mask.isEqual_(entry.image.maskView())) {
+      trace("repair", entry ? "mask or artwork replaced" : "new icon");
       update(view);
     }
   } catch (error) { report(error); }
 }
 
+// A replacement image can arrive several frames after cleanup. Keep the
+// retries local to this icon and cancel them on a new transition or switch.
+function handoff(view) {
+  if (!enabled || !roundness) return;
+  const key = view.hash();
+  if (updating.has(key)) return;
+  ensureLive(view);
+  if (repairs.has(key)) return;
+  const token = {};
+  repairs.set(key, token);
+  for (const delay of [0.04, 0.24, 0.7]) {
+    after(delay, () => {
+      if (repairs.get(key) !== token) return;
+      if (delay === 0.7) repairs.delete(key);
+      if (enabled && roundness && view.window()) ensureLive(view);
+    });
+  }
+}
+
 function transitionRadius(view, native) {
   if (!enabled || !roundness || !Number.isFinite(native)) return native;
   const key = view.hash();
-  const entry = active.get(key);
-  if (!entry?.radius || updating.has(key)) return native;
-  return Math.max(native, entry.radius);
+  for (const fade of fades.values()) {
+    if (fade.owner === key && fade.clips.length) return Math.max(native, fade.clips[0].radius);
+  }
+  return native;
 }
 
 function shapeFade(image) {
   const id = image.hash();
   try {
-    const owner = enabled && roundness && image.window() && iconOwner(image);
-    if (!owner || !eligible(owner)) return releaseFade(id);
+    if (!enabled || !roundness || !image.window()) return releaseFade(id);
+    let owner = iconOwner(image);
+    if (!owner && image.respondsToSelector_("iconView")) {
+      const candidate = image.iconView();
+      if (candidate && iconClass && candidate.isKindOfClass_(iconClass)) owner = candidate;
+    }
+    if (!owner || !eligible(owner)) {
+      trace("fade-skip", owner ? "excluded" : "missing icon owner");
+      return releaseFade(id);
+    }
     const key = owner.hash();
     if (!active.has(key)) ensureLive(owner);
     const entry = active.get(key);
     const [, , width, height] = image.bounds();
     // Never crop a full-size app card or the label/badge on the outer icon.
+    const size = Math.round(width) + "x" + Math.round(height);
     if (!entry?.side || width <= 0 || height <= 0 || Math.abs(width - height) > 1
-        || width > entry.side * 2) return releaseFade(id);
+        || width > entry.side * 1.5) {
+      trace("fade-skip", size);
+      return releaseFade(id);
+    }
+    // A small local rectangle can be scaled to cover the screen.
+    if (image.respondsToSelector_("convertRect:toView:")) {
+      const rect = image.convertRect_toView_(image.bounds(), image.window());
+      if (Math.max(rect[2], rect[3]) > entry.side * 1.5) {
+        trace("fade-skip", "scaled preview");
+        return releaseFade(id);
+      }
+    }
+    trace("fade-clip", size);
     if (fades.get(id)?.owner !== key) releaseFade(id);
     if (!fades.has(id)) fades.set(id, { owner: key, transient: true, clips: [] });
     clipArtwork(fades.get(id), [image]);
   } catch (error) { report(error); }
 }
 
-hook("SBIconView", "iconImageCornerRadius", (view, orig) => transitionRadius(view, orig()));
-hook("SBIconView", "setCrossfadeCornerRadius:", (view, orig, radius) => {
+observe("SBIconView", "setCrossfadeCornerRadius:", (view, orig, radius) => {
   orig(transitionRadius(view, radius));
 });
-hook("SBIconView", "iconImageSnapshot", (view, orig) => {
-  ensureLive(view);
-  return orig();
+observe("SBIconView", "iconImageSnapshot", (view, orig) => {
+  repairs.delete(view.hash());
+  traceIcon("snapshot", view);
+  const result = orig();
+  if (enabled && roundness) handoff(view);
+  return result;
 });
-hook("SBIconView", "cleanupAfterCrossfade", (view, orig) => {
+observe("SBIconView", "cleanupAfterCrossfade", (view, orig) => {
   orig();
+  traceIcon("cleanup", view);
   releaseOwner(view.hash());
-  ensureLive(view);
+  handoff(view);
 });
+// An icon-sized temporary image can be attached without a crossfade
+// container. Scope the fallback to a direct child of an active app icon.
+if (imageClass) {
+  observe("SBIconImageView", "didMoveToWindow", (image, orig) => {
+    orig();
+    if (!enabled || !roundness) return;
+    try {
+      if (!image.window()) return releaseFade(image.hash());
+      const owner = image.superview();
+      if (!owner || !iconClass || !owner.isKindOfClass_(iconClass)) return;
+      const live = active.get(owner.hash());
+      if (!live?.side || isFolder(owner, owner.icon())) return;
+      if (image.isEqual_(artwork(owner))) {
+        releaseFade(image.hash());
+        handoff(owner);
+      } else if (image.bounds()[2] >= live.side * 0.8) {
+        trace("temporary", "additional icon image");
+        shapeFade(image);
+      }
+    } catch (error) { report(error); }
+  });
+}
 if (cls("SBIconImageCrossfadeView")) {
   for (const method of ["didMoveToWindow", "layoutSubviews"]) {
-    hook("SBIconImageCrossfadeView", method, (image, orig) => {
+    observe("SBIconImageCrossfadeView", method, (image, orig) => {
       orig();
       shapeFade(image);
     });
   }
 }
-hook("SBIconView", "didMoveToWindow", (view, orig) => {
+observe("SBIconView", "didMoveToWindow", (view, orig) => {
   orig();
-  if (active.has(view.hash())) ensureLive(view);
+  if (view.window()) ensureLive(view);
   enqueue(view);
 });
-hook("SBIconView", "_updateIconImageViewAnimated:", (view, orig, animated) => {
+observe("SBIconView", "_updateIconImageViewAnimated:", (view, orig, animated) => {
   orig(animated);
-  if (animated || active.has(view.hash())) ensureLive(view);
+  if (animated) traceIcon("animated", view);
+  if (animated && active.has(view.hash())) handoff(view);
+  else if (active.has(view.hash())) ensureLive(view);
   enqueue(view);
 });
 if (folderImageClass) {
-  hook("SBFolderIconImageView", "setBackgroundView:", (image, orig, background) => {
+  observe("SBFolderIconImageView", "setBackgroundView:", (image, orig, background) => {
     orig(background);
     queueFolder(image, background);
   });
-  hook("SBFolderIconImageView", "layoutSubviews", (image, orig) => {
+  observe("SBFolderIconImageView", "layoutSubviews", (image, orig) => {
     orig();
     queueFolder(image);
   });
 }
-onSwitch(on => { enabled = on; refresh(); });
-onPrefs(refresh);
-refresh();
+onSwitch(on => { enabled = on; refresh(true); });
+onPrefs(() => refresh(false));
+refresh(true);

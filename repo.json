@@ -5,24 +5,24 @@
   {
    "id": "com.m3trika.islandoffset",
    "name": "Island Offset",
-   "version": "0.3.0",
+   "version": "0.4.0",
    "author": "m3trika",
    "description": "Move an existing Dynamic Island below the notch in portrait. Experimental, requires an active Island.",
    "section": "Status Bar",
    "only": "bar",
-   "file": "packages/com.m3trika.islandoffset-0.3.0.json",
-   "sha256": "883699a2d4917d2e8fc04c52bdb08eccd11737367dc3d893741e3c553b55f845",
+   "file": "packages/com.m3trika.islandoffset-0.4.0.json",
+   "sha256": "f96cc59666aa718ac83b35b5bae0d6b935557b44c82ddf2f317b8d61631f549c",
    "icon": "icons/com.m3trika.islandoffset.png"
   },
   {
    "id": "com.m3trika.roundicons",
    "name": "Round Icons",
-   "version": "1.4.0",
+   "version": "1.5.0",
    "author": "m3trika",
    "description": "Round app icons and folders on the Home Screen, inside folders and in the Dock. Reduce shiny edges and hide shadows independently.",
    "section": "Home Screen",
-   "file": "packages/com.m3trika.roundicons-1.4.0.json",
-   "sha256": "ced6eccded12f664a5cf7ed281cc240d36f5393ec214f4eda40a94d419e85b7a",
+   "file": "packages/com.m3trika.roundicons-1.5.0.json",
+   "sha256": "fb8575de0e8a1d43227abcc5c493ea2499661e16b5c8c0dbe11f7d6b6b33e661",
    "icon": "icons/com.m3trika.roundicons.png"
   }
  ],

@@ -67,9 +67,10 @@ class Icon extends View {
   subviews() { return [this.image]; }
 }
 
-function load(icons, previews = []) {
+function load(icons, previews = [], options = {}) {
   const timers = [], hooks = {}, prefs = Object.fromEntries(pkg.prefs.map(p => [p.key, p.default]));
-  const state = { hooks, prefs, flush() { while (timers.length) timers.shift()(); } };
+  Object.assign(prefs, options.prefs);
+  const state = { hooks, prefs, logs: [], flush() { while (timers.length) timers.shift()(); } };
   runInNewContext(pkg.script, {
     cls: name => ({
       UIView: { new: () => new View() },
@@ -94,15 +95,17 @@ function load(icons, previews = []) {
       return () => { delete state.renew; };
     },
     hook: (cls, method, handler) => {
-      hooks[cls === 'SBIconImageCrossfadeView' ? 'fade.' + method : method] = handler;
+      const prefix = cls === 'SBIconImageCrossfadeView' ? 'fade.' : cls === 'SBIconImageView' ? 'image.' : '';
+      hooks[prefix + method] = handler;
+      return true;
     },
     whenGone: (target, method, value) => {
       assert.ok(['setMaskView:', 'setClipsToBounds:'].includes(method));
       assert.equal(value, 0);
     },
-    log: error => assert.fail(error)
+    log: msg => msg.startsWith("[RI]") ? state.logs.push(msg) : assert.fail(msg)
   }, { timeout: 1000 });
-  state.flush();
+  if (!options.defer) state.flush();
   return state;
 }
 
@@ -473,15 +476,16 @@ test('replacing a shine layer, exclusion and disable clean up rim overrides', ()
   assert.equal(s.renew, undefined);
 });
 
-test('snapshot and closing handoff both see a round icon before the deferred queue runs', () => {
+test('native snapshot is left alone and live icon returns before the deferred queue runs', () => {
   const app = new Icon(), s = load([app]), h = s.hooks;
   const snapshot = {};
   app.image.setMaskView_(null);
   const result = h.iconImageSnapshot(app, () => {
-    assert.equal(app.image.maskView().radius, 30);
+    assert.equal(app.image.maskView(), null);
     return snapshot;
   });
   assert.equal(result, snapshot);
+  assert.equal(app.image.maskView().radius, 30);
   const old = app.image;
   h['_updateIconImageViewAnimated:'](app, () => { app.image = new View('SBIconImageView'); }, true);
   assert.ok(!old.maskView());
@@ -497,18 +501,24 @@ test('snapshot and closing handoff both see a round icon before the deferred que
 test('native transition radius follows roundness once and skips excluded locations', () => {
   const app = new Icon(), dock = new Icon('Dock'), widget = new Icon('Root', 'SBWidgetIcon');
   const s = load([app, widget, dock]), h = s.hooks;
-  app.iconImageCornerRadius = () => h.iconImageCornerRadius(app, () => 12);
-  assert.equal(app.iconImageCornerRadius(), 30);
+  assert.equal(h.iconImageCornerRadius, undefined);
+  const temp = new View('SBIconImageCrossfadeView');
+  temp.parent = app;
+  temp.window = () => true;
+  temp.setCornerRadius_(12);
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 12), 12);
+  h['fade.layoutSubviews'](temp, () => {});
   h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 30), 12);
   h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 44), 44);
-  assert.equal(h.iconImageCornerRadius(widget, () => 12), 12);
+  h['setCrossfadeCornerRadius:'](widget, radius => assert.equal(radius, 12), 12);
   Object.assign(s.prefs, { roundness: 50, dock: false });
   s.change(); s.flush();
-  assert.equal(app.iconImageCornerRadius(), 21);
+  h['fade.layoutSubviews'](temp, () => {});
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 21), 12);
   assert.equal(app.image.maskView().radius, 21);
-  assert.equal(h.iconImageCornerRadius(dock, () => 12), 12);
+  h['setCrossfadeCornerRadius:'](dock, radius => assert.equal(radius, 12), 12);
   s.toggle(false);
-  assert.equal(app.iconImageCornerRadius(), 12);
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius, 12), 12);
 });
 
 test('crossfade rounds the temporary icon and leaves the rectangular app card intact', () => {
@@ -563,4 +573,59 @@ test('transition starts before queued attachment and respects native masks on re
   s.flush();
   assert.equal(app.image.maskView(), external);
   assert.equal(temp.cornerRadius(), 0);
+});
+
+test('activation retries a missing Home Screen, honors zero and ignores cancelled batches', () => {
+  const icons = [], app = new Icon(), dock = new Icon('Dock');
+  const s = load(icons, [], { defer: true, prefs: { roundness: null, dock: null } });
+  icons.push(app, dock);
+  s.flush();
+  assert.equal(app.image.maskView().radius, 30);
+  assert.equal(dock.image.maskView().radius, 30);
+  s.toggle(false);
+  s.toggle(true);
+  s.prefs.roundness = 0;
+  s.change(); s.flush();
+  assert.ok(!app.image.maskView() && !dock.image.maskView());
+  assert.equal(s.logs.length, 0);
+});
+
+test('rejects full-screen and scaled previews and repairs artwork replaced after cleanup', () => {
+  const app = new Icon(), temp = new View('SBIconImageCrossfadeView');
+  const s = load([app]), h = s.hooks;
+  temp.parent = app; temp.window = () => true;
+  temp.respondsToSelector_ = key => key === 'convertRect:toView:';
+  temp.convertRect_toView_ = () => [0, 0, 340, 340];
+  h['fade.layoutSubviews'](temp, () => {});
+  assert.ok(!temp.clipsToBounds());
+  h['setCrossfadeCornerRadius:'](app, r => assert.equal(r, 10), 10);
+  app.image.bounds = () => [0, 0, 360, 360];
+  app.image.setMaskView_(null);
+  h.iconImageSnapshot(app, () => ({}));
+  assert.ok(!app.image.maskView());
+  h.cleanupAfterCrossfade(app, () => {});
+  app.image = new View('SBIconImageView');
+  s.flush();
+  assert.equal(app.image.maskView().radius, 30);
+});
+
+test('diagnostic logs are opt-in, bounded and do not contain app labels', () => {
+  const app = new Icon(), s = load([app]), h = s.hooks;
+  app.label = 'SECRET APP';
+  s.prefs.diagnostics = true;
+  s.change(); s.flush();
+  const temp = new View('SBIconImageView');
+  temp.parent = app; temp.window = () => true;
+  h['image.didMoveToWindow'](temp, () => {});
+  assert.equal(temp.cornerRadius(), 30);
+  for (let i=0; i<100; i++) h.cleanupAfterCrossfade(app, () => {});
+  assert.ok(!temp.clipsToBounds());
+  assert.ok(s.logs.some(l => l.includes('cleanup')));
+  assert.ok(s.logs.some(l => l.includes('temporary')));
+  assert.ok(s.logs.length < 15);
+  assert.ok(!s.logs.join(' ').includes('SECRET'));
+  const count = s.logs.length;
+  s.prefs.diagnostics = false;
+  s.change(); s.flush();
+  assert.equal(s.logs.length, count);
 });
