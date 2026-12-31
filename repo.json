@@ -17,12 +17,12 @@
   {
    "id": "com.m3trika.roundicons",
    "name": "Round Icons",
-   "version": "1.6.0",
+   "version": "1.6.1",
    "author": "m3trika",
    "description": "Round app icons and folders on the Home Screen, inside folders and in the Dock. Reduce shiny edges and hide shadows independently.",
    "section": "Home Screen",
-   "file": "packages/com.m3trika.roundicons-1.6.0.json",
-   "sha256": "37b334eb1bd1fb5609c13e0d66114920b373aaa30c925f57f30d0af8791cc101",
+   "file": "packages/com.m3trika.roundicons-1.6.1.json",
+   "sha256": "7ff449bf6d53c249503224d47cfda924fcf2b46ea22158d8e249cae39b4a4ce1",
    "icon": "icons/com.m3trika.roundicons.png"
   }
  ],

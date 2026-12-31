@@ -680,3 +680,133 @@ test('visible icon lists are rounded before offscreen pages and batches yield', 
   s.flush();
   assert.ok(apps.every(app => app.image.maskView().radius === 30));
 });
+
+function wrappedApp() {
+  const app = new Icon(), wrapper = new View('SBHTouchPassThroughView');
+  wrapper.parent = app;
+  app.image.parent = wrapper;
+  wrapper.bounds = app.image.bounds = () => [0, 0, 64, 64];
+  app.image.convertRect_toView_ = () => [0, 0, 64, 64];
+  wrapper.subviews = () => [app.image];
+  app.subviews = () => [wrapper];
+  return { app, wrapper };
+}
+
+test('rounds a dedicated 64pt artwork wrapper with shadow hiding off and restores it on reuse', () => {
+  const { app, wrapper } = wrappedApp();
+  wrapper.radius = 11;
+  wrapper.shadow = 0.4;
+  const s = load([app], [], { prefs: { diagnostics: true } });
+  assert.equal(s.prefs.hideShadow, false);
+  assert.equal(wrapper.cornerRadius(), 32);
+  assert.ok(wrapper.clipsToBounds());
+  assert.equal(wrapper.animations.size, 0);
+  assert.ok(!app.clipsToBounds());
+  assert.ok(s.logs.some(line => line.includes('wrapper=rounded')));
+  s.prefs.roundness = 50;
+  s.change(); s.flush();
+  assert.equal(wrapper.cornerRadius(), app.image.maskView().radius);
+  app.image.parent = app;
+  s.hooks.cleanupAfterCrossfade(app, () => {});
+  s.flush();
+  assert.equal(wrapper.cornerRadius(), 11);
+  assert.ok(!wrapper.clipsToBounds());
+  app.image.parent = wrapper;
+  s.hooks.didMoveToWindow(app, () => {}); s.flush();
+  assert.ok(wrapper.clipsToBounds());
+  s.toggle(false);
+  assert.equal(wrapper.cornerRadius(), 11);
+  assert.ok(!wrapper.clipsToBounds());
+});
+
+test('never clips mixed, masked, misaligned, stretched or unrelated wrappers', () => {
+  for (const change of [
+    (w, v) => { w.subviews = () => [v, new View('SBIconBadgeView')]; },
+    (w, v) => { w.subviews = () => [v, new View('SBIconLabelView')]; },
+    w => { w.bounds = () => [0, 0, 64, 78]; },
+    w => { w.foreignLayer = new View(); },
+    w => { w.type = 'UIView'; },
+    (w, v) => { v.convertRect_toView_ = () => [3, 0, 64, 64]; },
+    (w, v) => { v.convertRect_toView_ = () => [0, 0, 375, 375]; }
+  ]) {
+    const { app, wrapper } = wrappedApp();
+    change(wrapper, app.image);
+    load([app]);
+    assert.ok(!wrapper.clipsToBounds() && !app.clipsToBounds());
+    assert.equal(app.image.maskView().radius, 32);
+  }
+});
+
+test('shadow switch covers wrapper and separate layers, including replacements after closing', () => {
+  const { app, wrapper } = wrappedApp();
+  const first = new View('CALayer'), next = new View('SBIconDropShadowLayer');
+  const badge = new View('SBIconBadgeShadowLayer'), progress = new View('SBIconProgressShadowView');
+  const label = new View('SBIconLabelShadowLayer');
+  first.layerName = 'drop shadow';
+  wrapper.shadow = 0.5;
+  wrapper.parts = [app.image, first, badge, label];
+  wrapper.subviews = () => [app.image, progress];
+  app.image.layerName = 'shadow';
+  const s = load([app], [], { prefs: { hideShadow: true } });
+  assert.equal(wrapper.animations.get(shadowKey).property, 'shadowOpacity');
+  assert.equal(first.animations.get(shadowKey).property, 'opacity');
+  for (const v of [progress, label, badge, app.image]) assert.equal(v.animations.size, 0);
+  assert.ok(!wrapper.clipsToBounds());
+  s.hooks.cleanupAfterCrossfade(app, () => { wrapper.parts = [app.image, next]; });
+  s.flush();
+  assert.equal(first.animations.size, 0);
+  assert.equal(next.animations.get(shadowKey).property, 'opacity');
+  s.prefs.hideShadow = false;
+  s.change(); s.flush();
+  assert.equal(next.animations.size + wrapper.animations.size, 0);
+});
+
+test('crossfade shadow suppression pauses for the full app preview and ends on cleanup', () => {
+  const { app, wrapper } = wrappedApp(), fade = new View('SBIconImageCrossfadeView');
+  const shadow = new View('SBIconShadowLayer');
+  fade.parent = app;
+  fade.window = () => ({ bounds: () => [0, 0, 375, 812] });
+  fade.shadow = 0.6;
+  fade.parts = [shadow];
+  fade.bounds = () => [0, 0, 64, 64];
+  fade.respondsToSelector_ = key => key === 'convertRect:toView:';
+  const s = load([app], [], { prefs: { hideShadow: true } });
+  const layout = side => s.hooks['fade.layoutSubviews'](fade, () => {
+    fade.convertRect_toView_ = () => [0, 0, side, side];
+  });
+  layout(140);
+  assert.equal(fade.animations.get(shadowKey).property, 'shadowOpacity');
+  assert.equal(shadow.animations.get(shadowKey).property, 'opacity');
+  layout(375);
+  assert.equal(fade.animations.size + shadow.animations.size, 0);
+  assert.ok(!wrapper.clipsToBounds());
+  layout(64);
+  assert.ok(shadow.animations.has(shadowKey));
+  s.hooks.cleanupAfterCrossfade(app, () => {}); s.flush();
+  assert.equal(fade.animations.size + shadow.animations.size, 0);
+  assert.ok(wrapper.clipsToBounds());
+});
+
+test('wrapper recovers on shrink or detach even without a crossfade cleanup callback', () => {
+  const { app, wrapper } = wrappedApp(), fade = new View('SBIconImageCrossfadeView');
+  fade.parent = app;
+  fade.window = () => !fade.detached;
+  const s = load([app]);
+  const layout = side => s.hooks['fade.layoutSubviews'](fade, () => {
+    fade.bounds = () => [0, 0, side, side];
+  });
+  layout(375);
+  assert.ok(!wrapper.clipsToBounds());
+  layout(64);
+  assert.equal(wrapper.cornerRadius(), 32);
+  layout(375);
+  s.hooks['fade.didMoveToWindow'](fade, () => { fade.detached = true; });
+  s.flush();
+  assert.ok(wrapper.clipsToBounds());
+  assert.equal(wrapper.cornerRadius(), 32);
+  const badge = new View('SBBadgeView');
+  wrapper.subviews = () => [app.image, badge];
+  s.hooks['_updateIconImageViewAnimated:'](app, () => {}, false); s.flush();
+  assert.ok(!wrapper.clipsToBounds());
+  assert.equal(wrapper.cornerRadius(), 0);
+});

@@ -149,6 +149,42 @@ function rimDecoration(name) {
     && /(?:specular(?:highlight|reflection)?|glint|shine|gloss|rimlight|edgelight|(?:glass|icon)(?:rim|glow)|glasshighlight)(?:overlay|effect|image)?(?:view|layer)?$/i.test(name.replace(/[ _-]/g, ""));
 }
 
+function shadowDecoration(name) {
+  return !/badge|label|selection|pressed|progress|highlight/i.test(name)
+    && /^(?:_?SBH?)?(?:app)?(?:icon(?:image)?)?(?:drop|outer|ambient|contact)?shadow(?:image|overlay)?(?:view|layer)?$/i.test(name.replace(/[ -]/g, ""));
+}
+
+// Only clip a dedicated artwork container. The same class can also hold
+// labels, badges or a stretched app card. Leave those containers untouched.
+function canRoundWrapper(wrapper, image, side) {
+  const bounds = wrapper.bounds();
+  if (Math.abs(bounds[2] - side) > 0.5 || Math.abs(bounds[3] - side) > 0.5 ||
+      wrapper.maskView() || wrapper.layer().mask()) return false;
+  const children = wrapper.subviews();
+  if (!children.some(child => child.isEqual_(image)) || children.some(child => {
+    if (child.isEqual_(image)) return false;
+    const name = String(child.class());
+    return !shadowDecoration(name) && !rimDecoration(name);
+  })) return false;
+  const frame = image.convertRect_toView_(image.bounds(), wrapper);
+  return frame.length === 4 && frame.every((value, i) => Math.abs(value - bounds[i]) <= 0.5);
+}
+
+function updateWrapper(entry) {
+  const { view, image, side } = entry;
+  const parent = image.superview();
+  const wrapper = parent && String(parent.class()) === "SBHTouchPassThroughView" &&
+    view.isEqual_(parent.superview()) ? parent : null;
+  entry.wrapper = wrapper;
+  const round = wrapper && !Array.from(fades.values()).some(f => f.owner === view.hash() && !f.clips.length)
+    && canRoundWrapper(wrapper, image, side);
+  if (round || entry.outline) {
+    if (!entry.outline) entry.outline = { clips: [] };
+    clipArtwork(entry.outline, round ? [wrapper] : [], entry.outerRadius);
+  }
+  trace("outline", "wrapper=" + (round ? "rounded" : wrapper ? "shared" : "none"));
+}
+
 function updateEffects(entry) {
   if (!hideShadow && !reduceRim) return restoreEffects(entry);
   const targets = [];
@@ -158,26 +194,31 @@ function updateEffects(entry) {
     }
   }
   const { view, image, background } = entry;
-  const hosts = [view, image];
-  if (view.respondsToSelector_("contentContainerView")) hosts.push(view.contentContainerView());
-  if (background) hosts.push(background);
-  const layers = hosts.filter(Boolean).map(host => host.layer());
+  const hosts = [image];
+  function include(host) {
+    if (host && !hosts.some(v => v.isEqual_(host))) hosts.push(host);
+  }
+  include(view);
+  include(entry.wrapper);
+  if (view && view.respondsToSelector_("contentContainerView")) include(view.contentContainerView());
+  include(background);
+  const layers = hosts.map(host => host.layer());
   function decoration(layer, key) {
     if (!layers.some(l => l.isEqual_(layer))) add(layer, "opacity", key);
   }
-  for (const host of hosts) {
-    if (!host) continue;
-    const layer = host.layer();
+  for (const [index, host] of hosts.entries()) {
+    const layer = layers[index];
     if (hideShadow && layer.shadowOpacity() > 0) add(layer, "shadowOpacity", shadowKey);
-    if (reduceRim) {
-      if ((host === image || host === background) && layer.borderWidth() > 0) {
-        add(layer, "borderWidth", rimKey);
-      }
-      // Some decorations are standalone layers without a UIView.
-      for (const child of layer.sublayers() || []) {
-        const name = String(child.name() || child.class());
-        if (rimDecoration(name)) decoration(child, rimKey);
-      }
+    if (reduceRim && (host === image || host === background) && layer.borderWidth() > 0) {
+      add(layer, "borderWidth", rimKey);
+    }
+    // Some decorations are standalone layers without a UIView.
+    for (const child of layer.sublayers() || []) {
+      const type = String(child.class());
+      const name = String(child.name() || type);
+      if (/badge|label|selection|pressed|progress/i.test(type + " " + name)) continue;
+      if (reduceRim && rimDecoration(name)) decoration(child, rimKey);
+      if (hideShadow && (shadowDecoration(name) || shadowDecoration(type))) decoration(child, shadowKey);
     }
     const named = [];
     if (hideShadow) {
@@ -187,9 +228,9 @@ function updateEffects(entry) {
     }
     for (const child of host.subviews()) {
       const name = String(child.class());
-      if (/Badge|Label/.test(name) || child.isEqual_(image)) continue;
+      if (/badge|label|selection|pressed|progress/i.test(name) || child.isEqual_(image)) continue;
       if (reduceRim && rimDecoration(name)) decoration(child.layer(), rimKey);
-      if (hideShadow && (/Shadow(Image)?View$/.test(name) || named.some(v => v && child.isEqual_(v)))) {
+      if (hideShadow && (shadowDecoration(name) || named.some(v => v && child.isEqual_(v)))) {
         decoration(child.layer(), shadowKey);
       }
     }
@@ -199,6 +240,8 @@ function updateEffects(entry) {
       old.layer.removeAnimationForKey_(old.key);
     }
   }
+  if (diagnostics) trace(entry.transient ? "fade-effects" : "effects",
+    "shadows=" + targets.filter(t => t.key === shadowKey).length + " total=" + targets.length);
   entry.effects = targets;
   for (const target of targets) suppress(target);
 }
@@ -213,7 +256,7 @@ function clearClip(clip) {
   if (!clipped && target.clipsToBounds()) target.setClipsToBounds_(false);
 }
 
-function clipArtwork(entry, targets) {
+function clipArtwork(entry, targets, artworkRadius) {
   for (const clip of entry.clips) {
     if (!targets.some(t => t.isEqual_(clip.target))) clearClip(clip);
   }
@@ -233,8 +276,8 @@ function clipArtwork(entry, targets) {
     }
     const max = Math.min(width, height) / 2;
     const base = Math.min(max, clip.original);
-    clip.radius = base + (max - base) * roundness;
-    if (entry.transient && layer.respondsToSelector_("cornerCurve") &&
+    clip.radius = artworkRadius ?? (base + (max - base) * roundness);
+    if ((entry.transient || artworkRadius != null) && layer.respondsToSelector_("cornerCurve") &&
         layer.respondsToSelector_("setCornerCurve:") && layer.cornerCurve() !== "circular") {
       clip.curve = layer.cornerCurve();
       layer.setCornerCurve_("circular");
@@ -244,11 +287,14 @@ function clipArtwork(entry, targets) {
   }
 }
 
-function releaseFade(key) {
+function releaseFade(key, detached = false) {
   const fade = fades.get(key);
   if (!fade) return;
   fades.delete(key);
+  restoreEffects(fade);
   for (const clip of fade.clips) clearClip(clip);
+  const live = active.get(fade.owner);
+  if (detached && live?.outline && !live.outline.clips.length) enqueue(live.view);
 }
 
 function releaseOwner(key) {
@@ -262,6 +308,7 @@ function restore(key, keepTransition = false) {
   const entry = active.get(key);
   if (!entry) return;
   restoreEffects(entry);
+  if (entry.outline) clipArtwork(entry.outline, []);
   if (entry.clips) {
     for (const clip of entry.clips) clearClip(clip);
     active.delete(key);
@@ -345,13 +392,15 @@ function applyIcon(view, key, preview) {
   const radius = nativeRadius + (maxRadius - nativeRadius) * roundness;
   mask.layer().setCornerRadius_(radius);
   if (!previous || !mask.isEqual_(previous.mask)) {
-    if (previous) restoreEffects(previous);
+    if (previous) restore(key, true);
     whenGone(image, "setMaskView:", 0);
     image.setMaskView_(mask);
     active.set(key, { view, image, mask, effects: [] });
   }
   const live = active.get(key);
   live.side = Math.min(width, height);
+  live.outerRadius = radius + inset;
+  updateWrapper(live);
   updateEffects(live);
 }
 
@@ -390,7 +439,7 @@ function refresh(force = false) {
     lines = 0;
     seen.clear();
     diagnostics = true;
-    trace("1.6.0", callbacks.join(" "));
+    trace("1.6.1", callbacks.join(" "));
   }
   diagnostics = debug;
   pending.clear();
@@ -401,9 +450,9 @@ function refresh(force = false) {
   folders = Boolean(pref("folders") ?? true);
   const value = Number(pref("roundness") ?? 100);
   roundness = enabled ? (Number.isFinite(value) ? Math.min(100, Math.max(0, value)) / 100 : 1) : 0;
-  trace("settings", "roundness=" + roundness + " active=" + active.size);
   hideShadow = roundness > 0 && Boolean(pref("hideShadow"));
   reduceRim = roundness > 0 && Boolean(pref("reduceRim"));
+  trace("settings", "roundness=" + roundness + " hideShadow=" + hideShadow + " reduceRim=" + reduceRim);
   const requested = Number(pref("edgeTrim") ?? 1);
   trim = reduceRim && Number.isFinite(requested) ? Math.min(3, Math.max(0, requested)) : 0;
   if (!hideShadow && !reduceRim && stopRenewal) {
@@ -483,7 +532,7 @@ function scanMissing() {
 
 // The app transition briefly owns a different image from the Home Screen.
 // Do not modify the source while iOS captures a full-size app snapshot.
-function ensureLive(view) {
+function ensureLive(view, recheck = false) {
   if (!enabled || !roundness) return;
   try {
     const key = view.hash();
@@ -493,17 +542,17 @@ function ensureLive(view) {
     if (!entry || !entry.image.isEqual_(artwork(view)) || !entry.mask.isEqual_(entry.image.maskView())) {
       trace("repair", entry ? "mask or artwork replaced" : "new icon");
       update(view);
-    }
+    } else if (recheck) update(view);
   } catch (error) { report(error); }
 }
 
 // A replacement image can arrive several frames after cleanup. Keep the
 // retries local to this icon and cancel them on a new transition or switch.
-function handoff(view) {
+function handoff(view, recheck = false) {
   if (!enabled || !roundness) return;
   const key = view.hash();
   if (updating.has(key)) return;
-  ensureLive(view);
+  ensureLive(view, recheck);
   if (repairs.has(key)) return;
   const token = {};
   repairs.set(key, token);
@@ -511,7 +560,7 @@ function handoff(view) {
     after(delay, () => {
       if (repairs.get(key) !== token) return;
       if (delay === 0.7) repairs.delete(key);
-      if (enabled && roundness && view.window()) ensureLive(view);
+      if (enabled && roundness && view.window()) ensureLive(view, delay === 0.7);
     });
   }
 }
@@ -530,6 +579,9 @@ function transitionRadius(view, native) {
 function pauseFade(image, id, fade, retry) {
   for (const clip of fade.clips) clearClip(clip);
   fade.clips = [];
+  restoreEffects(fade);
+  const outline = active.get(fade.owner)?.outline;
+  if (outline?.clips.length) clipArtwork(outline, []);
   if (retry || fade.checking) return;
   fade.checking = true;
   for (const delay of [0.06, 0.15, 0.28, 0.48]) {
@@ -544,7 +596,7 @@ function pauseFade(image, id, fade, retry) {
 function shapeFade(image, retry = false) {
   const id = image.hash();
   try {
-    if (!enabled || !roundness || !image.window()) return releaseFade(id);
+    if (!enabled || !roundness || !image.window()) return releaseFade(id, true);
     let owner = iconOwner(image);
     if (!owner && image.respondsToSelector_("iconView")) {
       const candidate = image.iconView();
@@ -561,7 +613,7 @@ function shapeFade(image, retry = false) {
       if (!active.has(key)) ensureLive(owner);
       const side = active.get(key)?.side;
       if (!side) return;
-      fade = { owner: key, side, transient: true, clips: [] };
+      fade = { owner: key, side, image, transient: true, clips: [], effects: [] };
       fades.set(id, fade);
     }
     const bounds = image.bounds();
@@ -584,7 +636,17 @@ function shapeFade(image, retry = false) {
       }
     }
     trace("fade-clip", "local=" + Math.round(width) + " screen=" + Math.round(rendered));
+    const starting = !fade.clips.length;
     clipArtwork(fade, [image]);
+    if (starting) {
+      const live = active.get(key);
+      if (live?.outline && !live.outline.clips.length) updateWrapper(live);
+    }
+    // Avoid walking the view and layer trees on every animation frame.
+    if (starting || ((hideShadow || reduceRim) && Date.now() - fade.lastCheck >= 100)) {
+      fade.lastCheck = Date.now();
+      updateEffects(fade);
+    }
   } catch (error) { report(error); }
 }
 
@@ -602,7 +664,7 @@ observe("SBIconView", "cleanupAfterCrossfade", (view, orig) => {
   orig();
   traceIcon("cleanup", view);
   releaseOwner(view.hash());
-  handoff(view);
+  handoff(view, true);
 });
 // An icon-sized temporary image can be attached without a crossfade
 // container. Scope the fallback to a direct child of an active app icon.
@@ -611,7 +673,7 @@ if (imageClass) {
     orig();
     if (!enabled || !roundness) return;
     try {
-      if (!image.window()) return releaseFade(image.hash());
+      if (!image.window()) return releaseFade(image.hash(), true);
       const owner = image.superview();
       if (!owner || !iconClass || !owner.isKindOfClass_(iconClass)) return;
       const live = active.get(owner.hash());
