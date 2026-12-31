@@ -24,6 +24,16 @@
    "file": "packages/com.m3trika.roundicons-1.7.0.json",
    "sha256": "3a7c2d7bf8bdbbbdcb10c7c0d9ad9be2b435f5fcc482c6fcfde59a349d3f5c5c",
    "icon": "icons/com.m3trika.roundicons.png"
+  },
+  {
+   "id": "com.34306.snow",
+   "name": "Snow",
+   "version": "1.0",
+   "description": "Snow drifts over the wallpaper behind your Home Screen icons.",
+   "section": "Home Screen",
+   "file": "packages/com.34306.snow-1.0.json",
+   "sha256": "72c24efe9931ddd9dba23773d14c99bc6e787c34fb7af8609cf075bb48b59bc5",
+   "icon": "icons/com.34306.snow.png"
   }
  ],
  "icon": "icon.png"

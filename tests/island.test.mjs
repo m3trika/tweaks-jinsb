@@ -10,8 +10,8 @@ const entry = catalog.packages.find(p => p.id === 'com.m3trika.islandoffset');
 const pkg = JSON.parse(read(entry.file));
 const target = 'SBSystemApertureContainerView';
 
-test('catalog contains only Island Offset and Round Icons, with matching package and icon', () => {
-  assert.deepEqual(catalog.packages.map(p => p.id).sort(), ['com.m3trika.islandoffset', 'com.m3trika.roundicons']);
+test('catalog lists all three tweaks and matches the Island Offset package and icon', () => {
+  assert.deepEqual(catalog.packages.map(p => p.id).sort(), ['com.34306.snow', 'com.m3trika.islandoffset', 'com.m3trika.roundicons']);
   assert.equal(createHash('sha256').update(read(entry.file)).digest('hex'), entry.sha256);
   const source = 'source/tweaks/IslandOffset/';
   assert.deepEqual(pkg, { ...JSON.parse(read(source + 'package.json')), script: read(source + 'tweak.js').toString() });

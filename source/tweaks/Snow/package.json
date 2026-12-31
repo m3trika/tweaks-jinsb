@@ -1,0 +1,12 @@
+{
+  "id": "com.34306.snow",
+  "name": "Snow",
+  "version": "1.0",
+  "description": "Snow drifts over the wallpaper behind your Home Screen icons.",
+  "section": "Home Screen",
+  "prefs": [
+    { "key": "density", "title": "Snowflakes", "kind": "slider", "default": 32, "min": 8, "max": 64, "step": 4 },
+    { "key": "speed", "title": "Fall speed (%)", "kind": "slider", "default": 100, "min": 25, "max": 200, "step": 5 },
+    { "key": "opacity", "title": "Opacity (%)", "kind": "slider", "default": 75, "min": 10, "max": 100, "step": 5 }
+  ]
+}
