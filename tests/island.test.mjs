@@ -54,7 +54,7 @@ class Island {
 }
 
 function load(views, options = {}) {
-  const state = { offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [] };
+  const state = { offset: options.offset ?? pkg.prefs[0].default, scans: 0, logs: [], timers: [] };
   runInNewContext(pkg.script, {
     device: { model: 'iPhone13,1', ...options.device },
     cls: name => options.missing || (name !== target && !options.companions) ? null : name,
@@ -79,6 +79,7 @@ function load(views, options = {}) {
       else assert.fail(method);
       return !options.noHook;
     },
+    after: (delay, callback) => state.timers.push({ delay, callback }),
     every: (delay, callback) => { state[delay === 1 ? 'tick' : 'discover'] = callback; },
     onPrefs: callback => { state.adjust = value => { state.offset = value; callback(); }; },
     onSwitch: fn => { state.toggle = fn; },
@@ -391,6 +392,12 @@ test('logged 68 pt layout moves one outer Island host and clears stale inner shi
     s.layout(main); s.tick();
   }
   assert.equal(host.writes,1);
+  const innerWrites = inner.writes;
+  for (const timer of s.timers.splice(0)) timer.callback();
+  assert.equal(host.point[1], 458);
+  assert.equal(host.writes, 3);
+  assert.equal(inner.writes, innerWrites);
+  assert.deepEqual(parts.map(p => p.point[1]), [30,30,0,30,30]);
   assert.equal(win.writes + main.writes + middle.writes,0);
   assert.deepEqual(s.logs, []);
   win.orientation = 3; s.tick();
@@ -399,4 +406,78 @@ test('logged 68 pt layout moves one outer Island host and clears stale inner shi
   assert.equal(host.point[1],458);
   s.toggle(false);
   assert.equal(host.point[1],390);
+});
+
+test('startup picks up late backgrounds and reapplies a saved 68 pt offset once', () => {
+  const main = new Island(), views = [main];
+  const s = load(views, { offset: 68, companions: true });
+  assert.equal(main.point[1], 98);
+  const bg = new Island(backing);
+  views.push(bg); // Appeared after the initial scan without an attachment callback.
+  s.tick();
+  assert.equal(bg.point[1], 30);
+  const [early, settled] = s.timers;
+  assert.equal(s.timers.length, 2);
+  assert.ok(early.delay > 0 && early.delay < settled.delay && settled.delay <= 3);
+  early.callback();
+  assert.equal(bg.point[1], 98);
+  assert.equal(main.writes, 1);
+
+  // The host still reports the right center, but the background has gone
+  // stale and needs a real position change to follow the host again.
+  let visibleY = 30;
+  main.onSet = () => { visibleY = main.point[1]; };
+  const mask = new Island(curtain);
+  views.push(mask);
+  settled.callback();
+  assert.equal(visibleY, 98);
+  assert.equal(main.writes, 3);
+  for (const part of views) assert.equal(part.point[1], 98);
+  const scans = s.scans;
+  for (let n = 0; n < 10; n++) s.tick();
+  assert.equal(s.scans, scans);
+  assert.equal(main.writes, 3);
+  assert.equal(s.timers.length, 2);
+  s.toggle(false);
+  for (const part of views) assert.equal(part.point[1], 30);
+});
+
+test('startup uses the latest preference and never reapplies a cancelled session', () => {
+  const main = new Island(), s = load([main]);
+  const old = s.timers.splice(0);
+  s.toggle(false);
+  s.toggle(true);
+  const count = s.scans, writes = main.writes;
+  for (const timer of old) timer.callback();
+  assert.equal(s.scans, count);
+  assert.equal(main.writes, writes);
+  assert.equal(s.timers.length, 2);
+  s.offset = 68; // Settings became available after the script started.
+  s.timers.shift().callback();
+  assert.equal(main.point[1], 98);
+  s.adjust(56);
+  s.timers.shift().callback();
+  assert.equal(main.point[1], 86);
+  assert.equal(s.offset, 56);
+  s.toggle(false);
+  assert.equal(main.point[1], 30);
+});
+
+test('startup callbacks respect zero, disable and rotation', () => {
+  for (const mode of ['zero', 'disabled', 'landscape']) {
+    const main = new Island(), s = load([main]);
+    if (mode === 'zero') s.adjust(0);
+    if (mode === 'disabled') s.toggle(false);
+    if (mode === 'landscape') main.orientation = 3;
+    const scans = s.scans;
+    for (const timer of s.timers.splice(0)) timer.callback();
+    assert.equal(main.point[1], 30);
+    assert.equal(main.values.size, 0);
+    if (mode !== 'landscape') assert.equal(s.scans, scans);
+    else {
+      main.orientation = 1;
+      s.tick();
+      assert.equal(main.point[1], 70);
+    }
+  }
 });

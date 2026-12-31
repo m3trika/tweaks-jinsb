@@ -185,7 +185,7 @@
     finally { updating.delete(key); }
   }
 
-  function reconcile() {
+  function reconcile(reapply = false) {
     if (resolving) return;
     resolving = true;
     try {
@@ -231,8 +231,11 @@
         waiting = false;
       }
       // Restore old roots before applying the shift to a replacement parent.
+      // On the last startup pass a backdrop may still be at its native
+      // position even though the host reports the right center. Restore and
+      // reapply in this same callback so iOS sees a real position change.
       for (const [key, root] of roots) {
-        if (!next.has(key)) place(root, 0);
+        if (reapply || !next.has(key)) place(root, 0);
       }
       roots.clear();
       for (const [key, root] of next) {
@@ -253,22 +256,24 @@
     parts.set(key, view);
   }
 
-  function discover() {
+  function discover(reapply = false) {
     for (const type of [name, ...companions]) {
       for (const view of views(type)) remember(view);
     }
-    reconcile();
+    reconcile(reapply);
     if (offset && !roots.size && !waiting) {
       log("Waiting for a portrait Dynamic Island view. Try an existing Live Activity.");
       waiting = true;
     }
   }
 
-  function refresh(scan) {
+  let session = 0;
+  function refresh(scan, reapply = false) {
     const oldOffset = offset;
     const requested = Number(pref("offsetY"));
     offset = Number.isFinite(requested) ? Math.min(96, Math.max(0, Math.round(requested))) : 0;
-    if (enabled && (scan || (!oldOffset && offset))) discover();
+    if (!offset) session++;
+    if (enabled && (scan || (!oldOffset && offset))) discover(reapply);
     else reconcile();
     if (!enabled) parts.clear();
   }
@@ -313,6 +318,19 @@
   every(1, () => { if (enabled && offset) reconcile(); });
   if (!observing) every(30, () => { if (enabled && offset) discover(); });
   onPrefs(() => refresh(false));
-  onSwitch(on => { enabled = on; refresh(on); });
-  refresh(true);
+  // SpringBoard can finish creating the Island after the initial scan.
+  // Read the current slider each time and discard callbacks from older runs.
+  function activate(on) {
+    const run = ++session;
+    enabled = on;
+    refresh(on);
+    if (!enabled || !offset) return;
+    function rescan(reapply) {
+      if (run === session && enabled && offset) refresh(true, reapply);
+    }
+    after(0.35, () => rescan(false));
+    after(2, () => rescan(true));
+  }
+  onSwitch(activate);
+  activate(true);
 })();

@@ -5,13 +5,13 @@
   {
    "id": "com.m3trika.islandoffset",
    "name": "Island Offset",
-   "version": "0.5.1",
+   "version": "0.5.2",
    "author": "m3trika",
    "description": "Move an existing Dynamic Island below the notch in portrait. Experimental, requires an active Island.",
    "section": "Status Bar",
    "only": "bar",
-   "file": "packages/com.m3trika.islandoffset-0.5.1.json",
-   "sha256": "dcfac7696e5a550b8ea0cad4d147b1247a64660d56182622bbbfb9e842640560",
+   "file": "packages/com.m3trika.islandoffset-0.5.2.json",
+   "sha256": "ff59c5889022b7ca516c26322e8c6d095e55d8daa3031caf67554c6fcb7b6f78",
    "icon": "icons/com.m3trika.islandoffset.png"
   },
   {
