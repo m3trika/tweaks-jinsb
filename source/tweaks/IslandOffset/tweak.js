@@ -56,7 +56,7 @@
     lastInspection = Date.now();
     try {
       const summary = Array.from(roots.values()).slice(0, 5).map(describe);
-      trace("layout", "offset=" + offset + " parts=" + parts.size + " roots=" + summary.join(" "));
+      trace("layout", "offset=" + offset + " parts=" + parts.size + " hosts=" + roots.size + " roots=" + summary.join(" "));
       const main = Array.from(parts.values()).find(v => v.isKindOfClass_(container));
       if (!main) return;
       const chain = [];
@@ -134,6 +134,34 @@
         }
       }
     }
+  }
+
+  // The device log shows three nested pass-through views. The innermost
+  // contains only the controls. Gain maps and curtains live on other branches.
+  // Choose the full-size host directly under the dedicated Island window.
+  function apertureHost(part, win) {
+    if (!win.respondsToSelector_ || !win.respondsToSelector_("class")
+        || typeOfView(win) !== "SBSystemApertureWindow") return null;
+    const chain = [];
+    for (let node = part.superview(); node && chain.length < 16; node = node.superview()) {
+      if (node.isEqual_(win)) {
+        const host = chain[chain.length - 1];
+        if (!host || typeOfView(host) !== "SBFTouchPassThroughView") return null;
+        const bounds = host.bounds(), screen = win.bounds();
+        if (Math.abs(bounds[2] - screen[2]) > 1 || Math.abs(bounds[3] - screen[3]) > 1) return null;
+        if (host.subviews().some(v => /StatusBar|Keyboard/.test(typeOfView(v)))) return null;
+        // A running 0.4 installation may have left the inner host shifted.
+        for (const ancestor of chain) {
+          if (!roots.has(ancestor.hash()) && pair(ancestor.layer().valueForKey_(marker))) {
+            roots.set(ancestor.hash(), ancestor);
+          }
+        }
+        return host;
+      }
+      if (/Window|StatusBar|Keyboard/.test(typeOfView(node))) break;
+      chain.push(node);
+    }
+    return null;
   }
 
   // Prefer one shared coordinate space for background, clip and controls.
@@ -227,8 +255,10 @@
         const primary = part.isKindOfClass_(container);
         const portraitMode = portrait(win);
         if (primary && portraitMode) content = true;
-        const root = rootFor(part, win);
-        if (primary) includeBackdrop(part, win, root, enabled && offset && portraitMode ? next : null);
+        const host = apertureHost(part, win);
+        const root = host || rootFor(part, win);
+        if (!primary && !host && part.bounds().slice(2).some(d => d <= 0)) continue;
+        if (primary && !host) includeBackdrop(part, win, root, enabled && offset && portraitMode ? next : null);
         if (portraitMode) attached.push({ part, root });
         // Collect previous-version markers even when the slider starts at zero.
         if (!roots.has(root.hash())) roots.set(root.hash(), root);
@@ -238,7 +268,14 @@
           next.set(root.hash(), root);
           members.set(part.hash(), root);
         }
-        // A nested part in an unrecognized wrapper can still share our root.
+        // Resolve descendants to the final host, including their layout callbacks.
+        for (const [key, root] of members) {
+          let outer = root;
+          for (let p = root.superview(); p; p = p.superview()) {
+            if (next.has(p.hash())) outer = p;
+          }
+          members.set(key, outer);
+        }
         for (const [key, root] of next) {
           for (let p = root.superview(); p; p = p.superview()) {
             if (next.has(p.hash())) { next.delete(key); break; }
@@ -289,7 +326,7 @@
       lines = 0;
       seen.clear();
       diagnostics = true;
-      trace("0.4.0", callbacks.join(" "));
+      trace("0.5.0", callbacks.join(" "));
     }
     diagnostics = debug;
     const oldOffset = offset;

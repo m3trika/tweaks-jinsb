@@ -70,7 +70,7 @@ class Icon extends View {
 function load(icons, previews = [], options = {}) {
   const timers = [], hooks = {}, prefs = Object.fromEntries(pkg.prefs.map(p => [p.key, p.default]));
   Object.assign(prefs, options.prefs);
-  const state = { hooks, prefs, logs: [], flush() { while (timers.length) timers.shift()(); } };
+  const state = { hooks, prefs, logs: [], step() { timers.shift()(); }, flush() { while (timers.length) timers.shift()(); } };
   runInNewContext(pkg.script, {
     cls: name => ({
       UIView: { new: () => new View() },
@@ -83,7 +83,7 @@ function load(icons, previews = [], options = {}) {
       }) }
     }[name] || name),
     views: name => name === 'SBIconView' ? icons.slice(0, 64)
-      : name === 'SBFolderIconImageView' ? previews : [{ subviews: () => icons }],
+      : name === 'SBFolderIconImageView' ? previews : (options.lists || [{ subviews: () => icons }]),
     pref: key => prefs[key],
     onPrefs: fn => { state.change = fn; },
     onSwitch: fn => { state.toggle = fn; },
@@ -95,7 +95,7 @@ function load(icons, previews = [], options = {}) {
       return () => { delete state.renew; };
     },
     hook: (cls, method, handler) => {
-      const prefix = cls === 'SBIconImageCrossfadeView' ? 'fade.' : cls === 'SBIconImageView' ? 'image.' : '';
+      const prefix = cls === 'SBFolderIconImageView' && method === 'didMoveToWindow' ? 'folder.' : cls === 'SBIconImageCrossfadeView' ? 'fade.' : cls === 'SBIconImageView' ? 'image.' : '';
       hooks[prefix + method] = handler;
       return true;
     },
@@ -337,9 +337,10 @@ test('updates a rebuilt folder background and recovers when layout resets clippi
   const preview = new View('SBFolderIconImageView'), first = new View(), second = new View();
   preview.parent = dock;
   const s = load([dock]);
+  assert.equal(s.hooks['setBackgroundView:'], undefined);
   const replace = bg => {
-    s.hooks['setBackgroundView:'](preview, v => assert.equal(v, bg), bg);
-    s.hooks.layoutSubviews(preview, () => {});
+    bg.type = 'SBFolderIconBackgroundView';
+    s.hooks.layoutSubviews(preview, () => { preview.subviews = () => [bg]; });
     s.flush();
   };
   replace(first);
@@ -628,4 +629,54 @@ test('diagnostic logs are opt-in, bounded and do not contain app labels', () => 
   s.prefs.diagnostics = false;
   s.change(); s.flush();
   assert.equal(s.logs.length, count);
+});
+
+test('logged 64x64 crossfade survives scaling and temporary 64x139 live artwork', () => {
+  const app = new Icon(), fade = new View('SBIconImageCrossfadeView');
+  app.image.bounds = fade.bounds = () => [0,0,64,64];
+  fade.parent = app;
+  fade.window = () => true;
+  fade.respondsToSelector_ = key => key === 'convertRect:toView:';
+  let screen = [0,0,64,64];
+  fade.convertRect_toView_ = () => screen;
+  const s = load([app]), h = s.hooks;
+  const layout = () => h['fade.layoutSubviews'](fade, () => {});
+  layout();
+  assert.equal(fade.cornerRadius(), 32);
+  screen = [0,0,140,140];
+  layout();
+  assert.equal(fade.cornerRadius(), 32);
+  app.image.bounds = () => [0,0,64,139];
+  h['_updateIconImageViewAnimated:'](app, () => {}, false);
+  s.flush();
+  assert.ok(!app.image.maskView());
+  assert.equal(fade.cornerRadius(), 32);
+  h['setCrossfadeCornerRadius:'](app, radius => assert.equal(radius,32), 14);
+  screen = [0,0,344,344];
+  layout();
+  assert.ok(!fade.clipsToBounds());
+  screen = [0,0,108,108];
+  s.flush();
+  assert.equal(fade.cornerRadius(),32);
+  app.image.bounds = () => [0,0,64,64];
+  h.cleanupAfterCrossfade(app, () => {});
+  assert.equal(app.image.maskView().radius,32);
+  assert.ok(!fade.clipsToBounds());
+  s.flush();
+  assert.ok(!fade.clipsToBounds());
+});
+
+test('visible icon lists are rounded before offscreen pages and batches yield', () => {
+  const apps = Array.from({length:80}, () => new Icon()), dock = new Icon('Dock');
+  function page(icons, x) {
+    return { window: () => ({bounds: () => [0,0,360,780]}), isHidden: () => false,
+      bounds: () => [0,0,360,780], convertRect_toView_: () => [x,0,360,780], subviews: () => icons };
+  }
+  const s = load([...apps,dock],[],{defer:true,lists:[page(apps,380),page([dock],0)]});
+  s.step();
+  assert.equal(dock.image.maskView().radius,30);
+  assert.ok(!apps[79].image.maskView());
+  assert.ok(apps.filter(app => app.image.maskView()).length <= 8);
+  s.flush();
+  assert.ok(apps.every(app => app.image.maskView().radius === 30));
 });

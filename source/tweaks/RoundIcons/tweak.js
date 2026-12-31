@@ -61,12 +61,28 @@ function iconOwner(image) {
 
 // A folder image can be nested below a wrapper or have a separate background.
 // The regular icon image getter may return a different image in that hierarchy.
-function queueFolder(image, background) {
+function queueFolder(image) {
   if (!enabled || !folders || !roundness) return;
   try {
     const owner = iconOwner(image);
-    if (owner) enqueue(owner, image, background);
+    if (owner) enqueue(owner, image);
   } catch (error) { report(error); }
+}
+
+// Resolve after layout, including on versions without a background setter.
+function folderBackground(image) {
+  for (const selector of ["backgroundView", "backgroundImageView"]) {
+    if (!image.respondsToSelector_(selector)) continue;
+    const bg = image.call(selector);
+    if (bg && !bg.isEqual_(image)) return bg;
+  }
+  const [, , width, height] = image.bounds();
+  for (const child of image.subviews()) {
+    if (!/^(?:_?SBH?FolderIcon(?:Background|Backdrop)(?:Image)?View|MTMaterialView)$/.test(String(child.class()))) continue;
+    const [, , w, h] = child.bounds();
+    if (Math.abs(width - w) <= 2 && Math.abs(height - h) <= 2) return child;
+  }
+  return null;
 }
 
 function isFolder(view, icon) {
@@ -241,8 +257,8 @@ function releaseOwner(key) {
   }
 }
 
-function restore(key) {
-  releaseOwner(key);
+function restore(key, keepTransition = false) {
+  if (!keepTransition) releaseOwner(key);
   const entry = active.get(key);
   if (!entry) return;
   restoreEffects(entry);
@@ -256,21 +272,21 @@ function restore(key) {
   active.delete(key);
 }
 
-function update(view, preview, background) {
+function update(view, preview) {
   const key = view.hash();
   if (updating.has(key)) return;
   updating.add(key);
-  try { applyIcon(view, key, preview, background); }
+  try { applyIcon(view, key, preview); }
   finally { updating.delete(key); }
 }
 
-function applyIcon(view, key, preview, background) {
+function applyIcon(view, key, preview) {
   const entry = active.get(key);
   if (!enabled || !roundness || !eligible(view)) return restore(key);
   if (!preview && entry && entry.preview) preview = entry.preview;
   if (preview && !view.isEqual_(iconOwner(preview))) preview = null;
   const image = preview || artwork(view);
-  if (entry && (!image || !entry.image.isEqual_(image))) restore(key);
+  if (entry && (!image || !entry.image.isEqual_(image))) restore(key, true);
   if (!image) { trace("skip", "no artwork"); return; }
   // Some versions expose a generic image with a native mask for the folder.
   const current = active.get(key);
@@ -287,9 +303,8 @@ function applyIcon(view, key, preview, background) {
       active.set(key, group);
     }
     if (preview) group.preview = preview;
-    if (background === undefined) {
-      background = image.respondsToSelector_("backgroundView") ? image.backgroundView() : group.background;
-    }
+    const background = folderBackground(image);
+    trace("folder", background ? "preview and background" : "preview only");
     group.background = background;
     const targets = [image];
     if (background && !background.isEqual_(image) && !background.isEqual_(view)) targets.push(background);
@@ -300,8 +315,10 @@ function applyIcon(view, key, preview, background) {
   const [x, y, width, height] = image.bounds();
   if (!(width > 0 && height > 0) || Math.abs(width - height) > 1
       || width > 128 || (current?.side && width > current.side * 1.5)) {
-    trace("skip-size", Math.round(width) + "x" + Math.round(height));
-    restore(key);
+    // The live artwork can become a 64x139 app card while its independent
+    // 64x64 crossfade still needs a circular clip.
+    trace("live-size", Math.round(width) + "x" + Math.round(height));
+    restore(key, true);
     return;
   }
   let mask = image.maskView();
@@ -339,25 +356,28 @@ function applyIcon(view, key, preview, background) {
 }
 
 // Wait until the icon has its final bounds and combine duplicate updates.
-function enqueue(view, preview, background) {
+function enqueue(view, preview) {
   if (!enabled || roundness === 0) return;
   const key = view.hash();
-  const prior = pending.get(key);
-  if (!prior || (preview && (background !== undefined || !preview.isEqual_(prior.preview)))) {
-    pending.set(key, { view, preview, background });
-  }
-  if (scheduled) return;
+  if (!pending.has(key) || preview) pending.set(key, { view, preview });
+  scheduleBatch();
+}
+
+function scheduleBatch() {
+  if (scheduled || !pending.size) return;
   scheduled = true;
   const pass = generation;
-  after(0.025, () => {
+  after(0.02, () => {
     if (pass !== generation) return;
-    scheduled = false;
-    const batch = Array.from(pending.values());
-    pending.clear();
-    for (const { view, preview, background } of batch) {
-      try { update(view, preview, background); } catch (error) { report(error); }
+    let count = 0;
+    for (const [key, { view, preview }] of pending) {
+      pending.delete(key);
+      try { update(view, preview); } catch (error) { report(error); }
+      if (++count === 8) break;
     }
-    trace("batch", "queued=" + batch.length + " active=" + active.size);
+    scheduled = false;
+    trace("batch", "processed=" + count + " pending=" + pending.size + " active=" + active.size);
+    scheduleBatch();
   });
 }
 
@@ -370,7 +390,7 @@ function refresh(force = false) {
     lines = 0;
     seen.clear();
     diagnostics = true;
-    trace("1.5.0", callbacks.join(" "));
+    trace("1.6.0", callbacks.join(" "));
   }
   diagnostics = debug;
   pending.clear();
@@ -408,29 +428,55 @@ function refresh(force = false) {
   }
   for (const entry of active.values()) enqueue(entry.view);
   if (!force && active.size && oldRadius && dock === oldDock && folders === oldFolders) return;
-  scan();
-  // The Home Screen may still be detached at activation. Retry a bounded
-  // number of times, including once for a partially populated first page.
+  // Check visibility once per list, not once per icon. Start the visible
+  // page and Dock before walking the other pages or doing global searches.
+  const later = [];
+  if (iconClass) {
+    for (const list of views("SBIconListView")) {
+      if (onScreen(list)) queueList(list);
+      else later.push(list);
+    }
+  }
+  trace("visible", "pending=" + pending.size + " deferredLists=" + later.length);
+  after(0.06, () => {
+    if (pass !== generation || !enabled || !roundness) return;
+    for (const list of later) queueList(list);
+  });
+  // Cover icons outside the lists, including ones created after activation.
   for (const delay of [0.35, 1.2, 2.5]) {
     after(delay, () => {
       if (pass !== generation || !enabled || !roundness) return;
-      if (delay === 0.35 || !active.size) scan();
+      if (delay === 0.35 || !active.size) scanMissing();
     });
   }
 }
 
-function scan() {
-  // A single views() result is capped. Include the children of each icon list.
-  for (const view of views("SBIconView")) enqueue(view);
+function onScreen(list) {
+  try {
+    if (!list.window || !list.convertRect_toView_) return true;
+    const win = list.window();
+    if (!win || list.isHidden()) return false;
+    const [x,y,w,h] = list.convertRect_toView_(list.bounds(), win);
+    const [, , width, height] = win.bounds();
+    return w > 0 && h > 0 && x < width && y < height && x+w > 0 && y+h > 0;
+  } catch (error) { return true; }
+}
+
+function queueList(list) {
+  for (const child of list.subviews()) {
+    if (child.isKindOfClass_(iconClass)) enqueue(child);
+  }
+}
+
+function scanMissing() {
+  for (const view of views("SBIconView")) {
+    if (!active.has(view.hash())) enqueue(view);
+  }
   if (folders && folderImageClass) {
     for (const preview of views("SBFolderIconImageView")) queueFolder(preview);
   }
-  if (iconClass) {
-    for (const list of views("SBIconListView")) {
-      for (const child of list.subviews()) {
-        if (child.isKindOfClass_(iconClass)) enqueue(child);
-      }
-    }
+  if (iconClass && !active.size) {
+    for (const list of views("SBIconListView")) queueList(list);
   }
   trace("scan", "pending=" + pending.size + " active=" + active.size);
 }
@@ -479,7 +525,23 @@ function transitionRadius(view, native) {
   return native;
 }
 
-function shapeFade(image) {
+// While a large preview is visible, restore its normal corners but keep
+// the icon size and owner. Scaling alone may not cause another layout.
+function pauseFade(image, id, fade, retry) {
+  for (const clip of fade.clips) clearClip(clip);
+  fade.clips = [];
+  if (retry || fade.checking) return;
+  fade.checking = true;
+  for (const delay of [0.06, 0.15, 0.28, 0.48]) {
+    after(delay, () => {
+      if (fades.get(id) !== fade) return;
+      if (delay === 0.48) fade.checking = false;
+      if (!fade.clips.length) shapeFade(image, true);
+    });
+  }
+}
+
+function shapeFade(image, retry = false) {
   const id = image.hash();
   try {
     if (!enabled || !roundness || !image.window()) return releaseFade(id);
@@ -493,28 +555,36 @@ function shapeFade(image) {
       return releaseFade(id);
     }
     const key = owner.hash();
-    if (!active.has(key)) ensureLive(owner);
-    const entry = active.get(key);
-    const [, , width, height] = image.bounds();
-    // Never crop a full-size app card or the label/badge on the outer icon.
-    const size = Math.round(width) + "x" + Math.round(height);
-    if (!entry?.side || width <= 0 || height <= 0 || Math.abs(width - height) > 1
-        || width > entry.side * 1.5) {
-      trace("fade-skip", size);
-      return releaseFade(id);
+    if (fades.get(id)?.owner !== key) releaseFade(id);
+    let fade = fades.get(id);
+    if (!fade) {
+      if (!active.has(key)) ensureLive(owner);
+      const side = active.get(key)?.side;
+      if (!side) return;
+      fade = { owner: key, side, transient: true, clips: [] };
+      fades.set(id, fade);
     }
-    // A small local rectangle can be scaled to cover the screen.
+    const bounds = image.bounds();
+    const [, , width, height] = bounds;
+    if (!(width > 0 && height > 0) || Math.abs(width - height) > 1 || width > fade.side * 1.5) {
+      trace("fade-pause", "local " + Math.round(width) + "x" + Math.round(height));
+      return pauseFade(image, id, fade, retry);
+    }
+    // A scaled icon still has a square local coordinate system. Keep its
+    // radius in those units while it grows, but exclude large app previews.
+    let rendered = width;
     if (image.respondsToSelector_("convertRect:toView:")) {
-      const rect = image.convertRect_toView_(image.bounds(), image.window());
-      if (Math.max(rect[2], rect[3]) > entry.side * 1.5) {
-        trace("fade-skip", "scaled preview");
-        return releaseFade(id);
+      const win = image.window();
+      const [, , w, h] = image.convertRect_toView_(bounds, win);
+      rendered = Math.max(w, h);
+      const limit = Math.min(fade.side * 3, win.bounds ? win.bounds()[2] * 0.6 : 192);
+      if (!(w > 0 && h > 0) || rendered > limit || Math.abs(w-h) > rendered * 0.15) {
+        trace("fade-pause", "screen " + Math.round(w) + "x" + Math.round(h));
+        return pauseFade(image, id, fade, retry);
       }
     }
-    trace("fade-clip", size);
-    if (fades.get(id)?.owner !== key) releaseFade(id);
-    if (!fades.has(id)) fades.set(id, { owner: key, transient: true, clips: [] });
-    clipArtwork(fades.get(id), [image]);
+    trace("fade-clip", "local=" + Math.round(width) + " screen=" + Math.round(rendered));
+    clipArtwork(fade, [image]);
   } catch (error) { report(error); }
 }
 
@@ -577,9 +647,9 @@ observe("SBIconView", "_updateIconImageViewAnimated:", (view, orig, animated) =>
   enqueue(view);
 });
 if (folderImageClass) {
-  observe("SBFolderIconImageView", "setBackgroundView:", (image, orig, background) => {
-    orig(background);
-    queueFolder(image, background);
+  observe("SBFolderIconImageView", "didMoveToWindow", (image, orig) => {
+    orig();
+    if (image.window()) queueFolder(image);
   });
   observe("SBFolderIconImageView", "layoutSubviews", (image, orig) => {
     orig();

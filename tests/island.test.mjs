@@ -365,3 +365,48 @@ test('diagnostic logs are opt-in, bounded and omit view content', () => {
   s.tick();
   assert.equal(s.logs.length, count);
 });
+
+test('logged 68 pt layout moves one outer Island host and clears stale inner shifts', () => {
+  const win = new Island('SBSystemApertureWindow');
+  win.windowScene = () => win;
+  win.size = [0,0,360,780];
+  win.respondsToSelector_ = key => ['class','interfaceOrientation'].includes(key);
+  const wrapper = parent => {
+    const v = new Island('SBFTouchPassThroughView', parent);
+    v.size = [0,0,360,780]; v.point = [180,390];
+    return v;
+  };
+  const host = wrapper(win), middle = wrapper(host), inner = wrapper(middle);
+  const main = new Island(target, inner);
+  const branches = [new Island('UIView', middle), new Island('UIView', host)];
+  const parts = [main, ...branches.flatMap(parent => [new Island(backing, parent), new Island(curtain, parent)])];
+  for (const part of parts) {
+    part.window = () => win;
+    part.size = [0,0,95,37]; part.point = [180,30];
+  }
+  parts[2].size = [0,0,0,0]; parts[2].point = [0,0];
+  inner.point[1] += 68;
+  inner.values.set('m3trikaIslandCenterV2',[0,68]);
+  for (const part of parts.slice(1)) {
+    const top = part.point[1] - part.size[3]/2;
+    part.values.set('m3trikaIslandCenterV2',[top,top+68]);
+    part.point[1] += 68;
+  }
+  const s = load(parts, {offset:68,companions:true,diagnostics:true});
+  assert.equal(host.point[1],458);
+  assert.equal(inner.point[1],390);
+  assert.deepEqual(parts.map(p => p.point[1]), [30,30,0,30,30]);
+  for (const width of [95,114,96,95]) {
+    main.size = [0,0,width,width===114?44:37];
+    s.layout(main); s.tick();
+  }
+  assert.equal(host.writes,1);
+  assert.equal(win.writes + main.writes + middle.writes,0);
+  assert.ok(s.logs.some(x => x.includes('parts=5') && x.includes('hosts=1')));
+  win.orientation = 3; s.tick();
+  assert.equal(host.point[1],390);
+  win.orientation = 1; s.tick();
+  assert.equal(host.point[1],458);
+  s.toggle(false);
+  assert.equal(host.point[1],390);
+});
